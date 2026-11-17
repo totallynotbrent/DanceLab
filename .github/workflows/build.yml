@@ -1,0 +1,148 @@
+name: Build and release Windows player
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag, for example v0.1.0 (leave empty for build only)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unity-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows x64 player
+    runs-on: windows-2022
+    timeout-minutes: 120
+
+    steps:
+      - name: Verify Unity license secrets
+        shell: pwsh
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        run: |
+          $missing = @()
+          if ([string]::IsNullOrWhiteSpace($env:UNITY_EMAIL)) { $missing += "UNITY_EMAIL" }
+          if ([string]::IsNullOrWhiteSpace($env:UNITY_PASSWORD)) { $missing += "UNITY_PASSWORD" }
+          if ($missing.Count -gt 0) {
+            Write-Error "Missing repository secrets: $($missing -join ', ')"
+            exit 1
+          }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-${{ runner.os }}-Unity-2022.3.62f3-StandaloneWindows64
+          restore-keys: |
+            Library-${{ runner.os }}-Unity-2022.3.62f3-StandaloneWindows64
+
+      - name: Pre-pull Unity editor image (survives Docker Hub rate limits)
+        shell: pwsh
+        run: |
+          foreach ($i in 1..12) {
+            docker info *> $null
+            if ($LASTEXITCODE -eq 0) { break }
+            Write-Host "docker daemon not up (attempt $i); waiting 10s"
+            Start-Sleep -Seconds 10
+          }
+          $img = "unityci/editor:windows-2022.3.62f3-windows-il2cpp-3"
+          $ok = $false
+          foreach ($i in 1..4) {
+            docker pull "mirror.gcr.io/$img"
+            if ($LASTEXITCODE -eq 0) { docker tag "mirror.gcr.io/$img" $img; $ok = $true; break }
+            Start-Sleep -Seconds (30 * $i)
+          }
+          if (-not $ok) {
+            foreach ($i in 1..4) {
+              docker pull $img
+              if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+              Start-Sleep -Seconds (60 * $i)
+            }
+          }
+          if (-not $ok) { Write-Error "could not pull $img"; exit 1 }
+
+      - name: Build Windows player
+        uses: game-ci/unity-builder@v4.8.2
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
+        with:
+          projectPath: .
+          unityVersion: 2022.3.62f3
+          targetPlatform: StandaloneWindows64
+          buildName: DanceLab
+          buildsPath: build
+          allowDirtyBuild: true
+          versioning: Semantic
+
+      - name: Package Windows build
+        shell: pwsh
+        run: |
+          $stage = "build/stage_dancelab"
+          Remove-Item -Path $stage -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -Path "build/StandaloneWindows64/*" -Destination $stage -Recurse -Force
+          Get-ChildItem -Path $stage -Directory -Filter "*_BackUpThisFolder_ButDontShipItWithYourGame" -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem -Path $stage -Directory -Filter "*_BurstDebugInformation_DoNotShip*" -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          $exe = Get-ChildItem -Path $stage -Filter "DanceLab.exe" -File | Select-Object -First 1
+          if ($exe) {
+            Get-ChildItem -Path $stage -Directory -Filter "*_Data" |
+              Where-Object { $_.Name -ne "DanceLab_Data" } |
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -Path $stage -Filter "*.exe" -File |
+              Where-Object { $_.BaseName -ne "DanceLab" -and $_.Name -ne "UnityCrashHandler64.exe" } |
+              Remove-Item -Force -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem -Path $stage -Include "*.pdb","*.mdb","*.mv2","*_s.debug" -Recurse -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+          Compress-Archive -Path "$stage/*" -DestinationPath "DanceLab-Windows-x64.zip" -Force
+
+      - name: Write release digest
+        shell: pwsh
+        run: |
+          $hash = Get-FileHash "DanceLab-Windows-x64.zip" -Algorithm SHA256
+          ("{0}  DanceLab-Windows-x64.zip" -f $hash.Hash.ToLower()) | Set-Content -Path "DanceLab-Windows-x64.zip.sha256" -Encoding ascii
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DanceLab-Windows-x64
+          path: |
+            DanceLab-Windows-x64.zip
+            DanceLab-Windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" "DanceLab-Windows-x64.zip" "DanceLab-Windows-x64.zip.sha256" --title "$RELEASE_TAG" --notes ""

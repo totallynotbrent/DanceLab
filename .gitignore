@@ -1,0 +1,38 @@
+# Unity editor state
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Bb]uild/
+/[Bb]uilds/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/[Mm]emoryCaptures/
+
+# decoded from the local game install at runtime, never shipped or committed
+# (runtime loads motion straight out of the game bundles, see GameCharacter.LoadSongClips)
+/Assets/Resources/dance/
+
+# builds and captures
+/win_build/
+/shots/
+/videos/
+/captures/
+*.mp4
+*.webm
+
+# agent-only
+plans/
+research/
+WORKLOG.md
+AGENT_HANDOFF.md
+.codex/
+.hermes/
+__pycache__/
+*.pyc
+.DS_Store
+
+# wine player logs from local captures
+/wine_logs/
+
+# internal notes, not shipped
+/docs/

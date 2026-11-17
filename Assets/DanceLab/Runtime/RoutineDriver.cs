@@ -1,0 +1,1064 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace DanceLab.Runtime
+{
+    /// <summary>One scheduled playback segment of a routine.</summary>
+    [Serializable]
+    public struct MotionSegment
+    {
+        public string clip;
+        public int start;
+        public int length;
+        public int head;
+        public float speed;
+        public bool loop;
+        public bool useSecondMotion;
+    }
+
+    /// <summary>A playable routine assembled from scheduled segments.</summary>
+    [Serializable]
+    public class Routine
+    {
+        public string id;
+        public float timelineHz = 60f;
+        public List<MotionSegment> segments = new List<MotionSegment>();
+
+        /// <summary>Resource holding the ensemble cast for this routine, if any.</summary>
+        public string castResource;
+
+        /// <summary>Resource holding the concert's authored stage placement track.</summary>
+        public string formationResource;
+    }
+
+    /// <summary>
+    /// Drives legacy animation clips according to the shipped timeline.
+    ///
+    /// The timeline advances at 60 Hz while the motion clips store 30 Hz keys, so the
+    /// mapping is clip_time = head_frame / 60 played at the clip's own 30 fps rate.
+    /// Sampling happens on proxy hierarchies that mirror the rig, because legacy clips
+    /// bind by transform path and SampleAnimation only writes paths that exist.
+    /// </summary>
+    public sealed class RoutineDriver : MonoBehaviour
+    {
+        public enum PlayStyle
+        {
+            Official,
+            Humanized,
+        }
+
+        /// <summary>
+        /// Who decides where a performer stands. The concert's own track moves them
+        /// around the stage, which is what the dance practice room uses; the static
+        /// slot keeps everybody on their own mark.
+        /// </summary>
+        public enum PlacementMode
+        {
+            StaticSlot,
+            AuthoredTrack,
+
+            /// <summary>
+            /// Fixed lanes across the room, one per member, keeping the concert's
+            /// left to right order. Nobody follows the authored stage track, so no
+            /// member crosses the room or walks through the others.
+            /// </summary>
+            FixedLane,
+        }
+
+        public const double TimelineHz = 60.0;
+
+        /// <summary>Fixed playback step, so playback and the offline metric agree exactly.</summary>
+        public const double FixedStep = 1.0 / 60.0;
+
+        [Header("Routine")]
+        public Routine routine;
+        public PlayStyle style = PlayStyle.Official;
+
+        /// <summary>
+        /// Whether the concert's authored stage track moves the performers or they
+        /// hold their own marks.
+        /// </summary>
+        public PlacementMode placementMode = PlacementMode.FixedLane;
+
+        /// <summary>Lateral spacing between lanes, in metres.</summary>
+        public float laneSpacing = 2.2f;
+
+        /// <summary>Depth of the back lanes, in metres.</summary>
+        public float laneBackDepth = 2.0f;
+
+        /// <summary>Height of the practice floor, in metres.</summary>
+        public float floorHeight = 0f;
+
+        [Header("Transport")]
+        public bool mirror;
+        public bool paused;
+        [Range(0.1f, 2f)] public float rate = 1f;
+        public float seekSeconds;
+
+        /// <summary>Follow bandwidth of the damped stage, in radians per second.</summary>
+        public float followOmega = 26f;
+
+        [Header("Humanized tuning")]
+        [Tooltip("Seconds spent interpolating a joint across an authored seam.")]
+        public float seamBlend = 0.18f;
+        [Tooltip("Degrees per second cap used to soften rotational jerks in humanized mode.")]
+        public float jerkLimit = 900f;
+        [Tooltip("Smoothing applied to every joint in humanized mode, in seconds.")]
+        public float jointDamping = 0.045f;
+
+        private AnimationClip[] clips;
+        private GameObject proxyA;
+        private GameObject proxyB;
+        private Transform[] rig;
+        private Transform[] bonesA;
+        private Transform[] bonesB;
+        private string[] paths;
+
+        private double routineTime;
+        private bool dirty = true;
+
+        private bool snapNext;
+
+        private readonly Dictionary<string, Vector3> rootOffsets =
+            new Dictionary<string, Vector3>();
+
+        private const string RootBone = "Position";
+
+        private struct BoneState
+        {
+            public Quaternion Rotation;
+            public Vector3 Position;
+            public bool HasPosition;
+            public bool HasScale;
+        }
+
+        public double RoutineTime => routineTime;
+
+        /// <summary>The baked rig this driver writes into.</summary>
+        public Transform[] Rig => rig;
+
+        /// <summary>A real game character driven from the same computed pose, when present.</summary>
+        public GameCharacter character;
+
+        /// <summary>Members of an ensemble cast, each on its own motion clip.</summary>
+        public readonly List<EnsembleSlot> ensemble = new List<EnsembleSlot>();
+
+        /// <summary>The concert's authored stage placement track, when the routine has one.</summary>
+        public readonly FormationPlayer formation = new FormationPlayer();
+
+        /// <summary>One ensemble member: the character plus the clip its slot plays.</summary>
+        [Serializable]
+        public sealed class EnsembleSlot
+        {
+            public GameCharacter member;
+            public string clipName;
+
+            /// <summary>The concert's own slot group for this member, which fixes its place on stage.</summary>
+            public string slotGroup;
+
+            /// <summary>Whether the concert hides this member at the current moment.</summary>
+            public bool visible = true;
+
+            /// <summary>Last stage spot where the concert showed this member.</summary>
+            public Vector3 lastShown;
+            public bool hasLastShown;
+
+            /// <summary>
+            /// The scheduled segments this member dances, in timeline order. A concert
+            /// may switch a performer's clip several times, so the schedule is per member
+            /// rather than shared by the whole cast.
+            /// </summary>
+            public List<MotionSegment> segments = new List<MotionSegment>();
+
+            /// <summary>
+            /// Whether the concert's own switch may take this member off stage. The
+            /// practice room keeps everybody on screen and treats the authored switch
+            /// as a hint only.
+            /// </summary>
+            public bool allowHide;
+
+            /// <summary>This member's lane mark on the practice floor.</summary>
+            public Vector3 laneMark;
+
+            /// <summary>True once the lane mark has been laid out.</summary>
+            public bool hasLaneMark;
+
+            /// <summary>Yaw the member keeps while dancing in her lane.</summary>
+            public float laneYaw;
+
+            /// <summary>True once the lane yaw has been solved from the feet.</summary>
+            public bool laneYawSolved;
+
+                        /// <summary>Finds the segment that covers the given routine time.</summary>
+            public MotionSegment SegmentAt(double time, float hz, out double clipTime)
+            {
+                clipTime = 0.0;
+                if (segments == null || segments.Count == 0)
+                {
+                    return default(MotionSegment);
+                }
+
+                var index = 0;
+                for (var i = segments.Count - 1; i >= 0; i--)
+                {
+                    if (time >= segments[i].start / hz)
+                    {
+                        index = i;
+                        break;
+                    }
+                }
+
+                var seg = segments[index];
+                var into = time - seg.start / hz;
+                clipTime = seg.head / hz + into * seg.speed;
+                return seg;
+            }
+        }
+        public float Duration
+        {
+            get
+            {
+                if (routine == null || routine.segments.Count == 0)
+                {
+                    return 0f;
+                }
+                var last = routine.segments[routine.segments.Count - 1];
+                return (float)((last.start + last.length) / (double)routine.timelineHz);
+            }
+        }
+
+        public void Configure(Routine rt, AnimationClip[] clipTable, Transform rigRoot, string[] rigPaths)
+        {
+            routine = rt;
+            clips = clipTable;
+            paths = rigPaths;
+
+            if (proxyA != null)
+            {
+                Dispose(proxyA);
+            }
+            if (proxyB != null)
+            {
+                Dispose(proxyB);
+            }
+
+            proxyA = new GameObject("ProxyA");
+            proxyB = new GameObject("ProxyB");
+
+            rig = new Transform[paths.Length];
+            bonesA = new Transform[paths.Length];
+            bonesB = new Transform[paths.Length];
+
+            for (var i = 0; i < paths.Length; i++)
+            {
+                rig[i] = RigFactory.CreateChain(transform, paths[i]);
+                bonesA[i] = RigFactory.CreateChain(proxyA.transform, paths[i]);
+                bonesB[i] = RigFactory.CreateChain(proxyB.transform, paths[i]);
+            }
+
+            routineTime = 0.0;
+            dirty = true;
+        }
+
+        private float accumulator;
+
+        private void LateUpdate()
+        {
+            if (!paused && routine != null && routine.segments.Count > 0)
+            {
+                accumulator += (float)(Time.deltaTime * rate);
+                var stepped = false;
+                while (accumulator >= FixedStep)
+                {
+                    accumulator -= (float)FixedStep;
+                    StepTo(routineTime + FixedStep);
+                    stepped = true;
+                }
+                if (!stepped)
+                {
+                    dirty = true;
+                }
+            }
+            else if (dirty)
+            {
+                ApplyPose();
+            }
+        }
+
+        /// <summary>
+        /// Advances the routine by one fixed step. The offline meter uses the same call, so
+        /// the measured numbers describe exactly what the player shows.
+        /// </summary>
+        public void StepTo(double seconds)
+        {
+            var duration = Duration;
+            var t = seconds;
+            if (duration > 0f)
+            {
+                t = Mathf.Repeat((float)Math.Max(0.0, t), duration);
+            }
+            else
+            {
+                t = Math.Max(0.0, t);
+            }
+
+            if (Math.Abs(t - routineTime) > 0.5)
+            {
+                snapNext = true;
+            }
+
+            routineTime = t;
+            dirty = true;
+            ApplyPose();
+        }
+
+        public void Seek(double seconds)
+        {
+            var duration = Duration;
+            if (duration > 0f)
+            {
+                routineTime = Mathf.Repeat((float)Math.Max(0.0, seconds), duration);
+            }
+            else
+            {
+                routineTime = Math.Max(0.0, seconds);
+            }
+            dirty = true;
+            ApplyPose();
+        }
+
+        /// <summary>Resolves which scheduled segment covers the current routine time.</summary>
+        private int SegmentIndexAt(double t)
+        {
+            var segs = routine.segments;
+            for (var i = segs.Count - 1; i >= 0; i--)
+            {
+                if (t >= segs[i].start / routine.timelineHz)
+                {
+                    return i;
+                }
+            }
+            return 0;
+        }
+
+        /// <summary>Maps routine time into the owning segment's clip-local time.</summary>
+        public static double ClipTime(Routine rt, MotionSegment seg, double routineTime)
+        {
+            var segStart = seg.start / rt.timelineHz;
+            var into = routineTime - segStart;
+            return seg.head / rt.timelineHz + into * seg.speed;
+        }
+
+        public void ApplyPose()
+        {
+            if (routine == null || routine.segments.Count == 0 || rig == null)
+            {
+                return;
+            }
+
+            // an ensemble cast splits the single timeline across its own clips
+            if (ensemble.Count > 0)
+            {
+                foreach (var slot in ensemble)
+                {
+                    if (slot.member == null)
+                    {
+                        continue;
+                    }
+
+                    var ci = IndexOfClip(slot.clipName);
+                    if (ci < 0 || clips[ci] == null)
+                    {
+                        continue;
+                    }
+
+                    if (placementMode == PlacementMode.FixedLane)
+                    {
+                        PlaceInLane(slot);
+                    }
+                    else
+                    {
+                        PlaceOnAuthoredSpot(slot, (float)routineTime);
+                    }
+
+                    // every member dances her own schedule, because a concert may
+                    // switch one performer's clip while the others keep dancing
+                    if (slot.segments.Count > 0)
+                    {
+                        double segClipTime;
+                        var activeSeg = slot.SegmentAt(routineTime, routine.timelineHz, out segClipTime);
+                        var sci = IndexOfClip(activeSeg.clip);
+                        if (sci < 0 || clips[sci] == null)
+                        {
+                            continue;
+                        }
+
+                        PoseOnMember(slot.member, clips[sci], (float)segClipTime);
+                        continue;
+                    }
+
+                    PoseOnMember(slot.member, clips[ci], (float)routineTime);
+                }
+
+                if (placementMode == PlacementMode.FixedLane)
+                {
+                    PlantFeetAndFacing();
+                }
+                else
+                {
+                    RelaxOverlaps();
+                }
+
+                dirty = false;
+                return;
+            }
+
+            var idx = SegmentIndexAt(routineTime);
+            var seg = routine.segments[idx];
+
+            var clipIdx = IndexOfClip(seg.clip);
+            if (clipIdx < 0 || clips == null || clips[clipIdx] == null)
+            {
+                return;
+            }
+
+            var clip = clips[clipIdx];
+            var clipTime = ClipTime(routine, seg, routineTime);
+
+            if (character != null && character.Animator != null)
+            {
+                ApplyPoseOnCharacter(clip, seg, (float)clipTime);
+                return;
+            }
+
+            SampleInto(clip, clipTime, proxyA);
+            ApplyRootOffset(clip, proxyA);
+
+            var blend = style == PlayStyle.Humanized ? TryBlendAcrossSeam(idx, clipTime) : -1f;
+
+            for (var i = 0; i < rig.Length; i++)
+            {
+                var target = rig[i];
+                var src = bonesA[i];
+                if (target == null || src == null)
+                {
+                    continue;
+                }
+
+                var rot = src.localRotation;
+                var pos = src.localPosition;
+
+                if (blend >= 0f && bonesB[i] != null)
+                {
+                    var other = bonesB[i];
+                    rot = Quaternion.Slerp(other.localRotation, rot, blend);
+                    pos = Vector3.Lerp(other.localPosition, pos, blend);
+                }
+
+                if (style == PlayStyle.Humanized)
+                {
+                    rot = Humanize(target.localRotation, rot);
+                }
+
+                target.localRotation = mirror ? Mirror(rot) : rot;
+                target.localPosition = mirror
+                    ? new Vector3(-pos.x, pos.y, pos.z)
+                    : pos;
+            }
+
+            CopyToCharacter();
+
+            dirty = false;
+        }
+
+        /// <summary>
+        /// Retired: the synthetic copy path drifted the stage root. UmaLive's own
+        /// Animation-component sampling is used instead.
+        /// </summary>
+        private void ApplyPoseThroughRig(AnimationClip clip, float clipTime)
+        {
+            SampleInto(clip, clipTime, proxyA);
+            ApplyRootOffset(clip, proxyA);
+
+            if (Mathf.FloorToInt(Time.time) != lastCopyLogSecond)
+            {
+                lastCopyLogSecond = Mathf.FloorToInt(Time.time);
+                var srcHip = FindInDepth(proxyA.transform, "Hip");
+                var realHip = FindInDepth(character.Instance.transform, "Hip");
+                var srcElbow = FindInDepth(proxyA.transform, "Elbow_L");
+                var realElbow = FindInDepth(character.Instance.transform, "Elbow_L");
+                if (srcHip != null && realHip != null)
+                {
+                    var sr = srcHip.localRotation.eulerAngles;
+                    var rr = realHip.localRotation.eulerAngles;
+                    Debug.Log($"[dancelab] COPYCHECK Hip src=({sr.x:F1},{sr.y:F1},{sr.z:F1}) " +
+                              $"real=({rr.x:F1},{rr.y:F1},{rr.z:F1}) " +
+                              $"mapped={character.RealNodes.ContainsKey("Position/Hip")}");
+                }
+                if (srcElbow != null && realElbow != null)
+                {
+                    var sr = srcElbow.localRotation.eulerAngles;
+                    var rr = realElbow.localRotation.eulerAngles;
+                    Debug.Log($"[dancelab] COPYCHECK ElbowL src=({sr.x:F1},{sr.y:F1},{sr.z:F1}) " +
+                              $"real=({rr.x:F1},{rr.y:F1},{rr.z:F1})");
+                }
+            }
+
+            for (var i = 0; i < bonesA.Length && i < paths.Length; i++)
+            {
+                var src = bonesA[i];
+                Transform real;
+                if (src == null ||
+                    !character.RealNodes.TryGetValue(paths[i], out real) || real == null)
+                {
+                    continue;
+                }
+
+                real.localRotation = src.localRotation;
+                real.localPosition = src.localPosition;
+            }
+
+            if (style == PlayStyle.Humanized)
+            {
+                character.FilterPose(character.OrderedNodes, followOmega, jerkLimit, snapNext);
+                if (snapNext)
+                {
+                    snapNext = false;
+                }
+            }
+
+            // mirror lives in the frame flip only; scaling the model again stacks a second mirror
+            character.Instance.transform.localScale = Vector3.one;
+        }
+
+        /// <summary>
+        /// Plays the clip on the real character's own legacy Animation component, which
+        /// weighs Unity's own interpolation over the shipped skin rig.
+        /// </summary>
+        private void ApplyPoseOnCharacter(AnimationClip clip, MotionSegment seg, float clipTime)
+        {
+            var animator = character.Animator;
+            if (animator == null || clip == null)
+            {
+                return;
+            }
+
+            // exactly the uma-live path: enable the clip state, set its time, sample.
+            if (!animator.GetClip(clip.name))
+            {
+                animator.AddClip(clip, clip.name);
+            }
+
+            var state = animator[clip.name];
+            if (state == null)
+            {
+                if (!warnedStates.Add(clip.name))
+                {
+                    warnedStates.Add(clip.name);
+                    Debug.LogWarning($"[dancelab] no animation state for clip '{clip.name}'");
+                }
+                return;
+            }
+
+            state.enabled = true;
+            state.weight = 1f;
+            state.time = Mathf.Max(0f, clipTime);
+            animator.Sample();
+            state.enabled = false;
+
+            // the clip bakes stage locomotion into the Position node and sometimes into
+            // the skeleton itself, so plant her immediately after the sample, before
+            // anything observes the pose
+            character.CancelRootOffset();
+            character.HoldGround();
+
+            if (Mathf.FloorToInt(Time.time) != lastLoggedSecond)
+            {
+                lastLoggedSecond = Mathf.FloorToInt(Time.time);
+                var wp = character.Instance.transform.position;
+                var rp = character.Instance.transform.localPosition;
+                Debug.Log($"[dancelab] ROOTPOS t={routineTime:F2} world=({wp.x:F3},{wp.y:F3},{wp.z:F3}) local=({rp.x:F3},{rp.y:F3},{rp.z:F3})");
+                if (character.BindRoot != null)
+                {
+                    var bp = character.BindRoot.localPosition;
+                    var bw = character.BindRoot.position;
+                    Debug.Log($"[dancelab] POSNODE t={routineTime:F2} local=({bp.x:F3},{bp.y:F3},{bp.z:F3}) world=({bw.x:F3},{bw.y:F3},{bw.z:F3})");
+                }
+                var smr = character.Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+                if (smr != null)
+                {
+                    var bb = smr.bounds;
+                    Debug.Log($"[dancelab] CHARBOX t={routineTime:F2} center=({bb.center.x:F3},{bb.center.y:F3},{bb.center.z:F3}) size=({bb.size.x:F3},{bb.size.y:F3},{bb.size.z:F3}) inst=({character.Instance.transform.position.x:F3},{character.Instance.transform.position.y:F3},{character.Instance.transform.position.z:F3})");
+                }
+                var hipNode = FindInDepth(character.Instance.transform, "Hip");
+                var elbowNode = FindInDepth(character.Instance.transform, "Elbow_L");
+                if (hipNode != null && elbowNode != null)
+                {
+                    var eh = hipNode.localRotation.eulerAngles;
+                    var ee = elbowNode.localRotation.eulerAngles;
+                    Debug.Log($"[dancelab] BONECHECK t={Time.time:F2} clip={clip.name} ct={clipTime:F3} " +
+                              $"Hip=({eh.x:F1},{eh.y:F1},{eh.z:F1}) ElbowL=({ee.x:F1},{ee.y:F1},{ee.z:F1}) " +
+                              $"hipLocalPos=({hipNode.localPosition.x:F3},{hipNode.localPosition.y:F3},{hipNode.localPosition.z:F3})");
+                }
+            }
+
+            if (style == PlayStyle.Humanized)
+            {
+                character.FilterPose(character.OrderedNodes, followOmega, jerkLimit, snapNext);
+                if (snapNext)
+                {
+                    snapNext = false;
+                }
+            }
+
+            character.Instance.transform.localScale = Vector3.one;
+        }
+
+        private readonly HashSet<string> warnedStates = new HashSet<string>();
+        private int lastLoggedSecond = -1;
+        private int lastCopyLogSecond = -1;
+
+        private static Transform FindInDepth(Transform root, string name)
+        {
+            if (root.name == name)
+            {
+                return root;
+            }
+            for (var i = 0; i < root.childCount; i++)
+            {
+                var found = FindInDepth(root.GetChild(i), name);
+                if (found != null)
+                {
+                    return found;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Gives every member one lane mark on the practice floor and keeps her on
+        /// it. The cast order is the concert's own left to right order, so the room
+        /// reads the same way the stage does.
+        /// </summary>
+        private void LayoutLanes()
+        {
+            // the lane order is the concert's own left to right order, encoded in
+            // the slot group names: left2, left1, center, right1, right2. the lead
+            // (center) stands front and dead centre
+            foreach (var slot in ensemble)
+            {
+                if (slot.member == null)
+                {
+                    continue;
+                }
+
+                float x, z;
+                switch (slot.slotGroup)
+                {
+                    case "center":
+                        x = 0f; z = 0f;
+                        break;
+                    case "left1":
+                        x = -laneSpacing; z = 0f;
+                        break;
+                    case "right1":
+                        x = laneSpacing; z = 0f;
+                        break;
+                    case "left2":
+                        x = -laneSpacing * 0.5f; z = -laneBackDepth;
+                        break;
+                    case "right2":
+                        x = laneSpacing * 0.5f; z = -laneBackDepth;
+                        break;
+                    default:
+                        // unexpected group: keep her behind the camera line
+                        x = 0f; z = -laneBackDepth;
+                        break;
+                }
+
+                slot.laneMark = new Vector3(x, floorHeight, z);
+                slot.hasLaneMark = true;
+            }
+        }
+
+        /// <summary>
+        /// Holds one member on her lane mark, turned to face the room.
+        /// </summary>
+        private void PlaceInLane(EnsembleSlot slot)
+        {
+            if (!slot.hasLaneMark)
+            {
+                LayoutLanes();
+            }
+
+            // the rendered body is the prefab instance, not the wrapper object, so
+            // the mark has to land on the instance itself
+            slot.member.SetWorldPose(slot.laneMark, slot.laneYaw);
+            slot.visible = true;
+        }
+
+        /// <summary>
+        /// Keeps every performer's feet on the floor and turns her to face the room.
+        /// The correction is absolute, so a performer cannot sink or rise over time.
+        /// </summary>
+        private void PlantFeetAndFacing()
+        {
+            foreach (var slot in ensemble)
+            {
+                if (slot.member == null)
+                {
+                    continue;
+                }
+
+                var member = slot.member;
+
+                // the concert clips bake walking into the Position bone, so freezing
+                // that node at its first value is what keeps a member on her lane
+                member.CancelRootOffset();
+
+                // the concert's own formation track authors each slot's facing, so
+                // seed the solver with the rotY key at the current time instead of
+                // estimating it from a stride snapshot, which flips mid-step
+                if (!slot.laneYawSolved)
+                {
+                    Vector3 fp; float frot; bool fvis;
+                    if (formation != null
+                        && !string.IsNullOrEmpty(slot.slotGroup)
+                        && formation.HasRotationVariation(slot.slotGroup)
+                        && formation.Evaluate(slot.slotGroup, (float)routineTime, out fp, out frot, out fvis))
+                    {
+                        slot.laneYaw = frot;
+                        slot.laneYawSolved = true;
+                    }
+                    else
+                    {
+                        // fall back to the prefab's native facing; the concert clips
+                        // already carry the correct stage heading, so estimating yaw
+                        // from foot vectors only ever corrupts it
+                        slot.laneYaw = 0f;
+                        slot.laneYawSolved = true;
+                    }
+                }
+
+                member.Instance.transform.rotation =
+                    Quaternion.Euler(0f, slot.laneYaw, 0f);
+
+                // the mark is snapped onto the drawn body, because the baked travel
+                // moves the body inside the rig as well as the rig itself
+                member.SnapToFloorMark(slot.laneMark, floorHeight);
+            }
+        }
+
+        /// <summary>
+        /// Places one ensemble member where the concert's own formation track puts
+        /// her at this instant. Falls back to her fixed slot when the routine ships
+        /// no formation data, so a cast never collapses to the origin.
+        /// </summary>
+        private void PlaceOnAuthoredSpot(EnsembleSlot slot, float time)
+        {
+            var member = slot.member;
+            if (member?.Instance == null)
+            {
+                return;
+            }
+
+            var host = member.transform;
+            var target = member.CurrentSlot;
+            var rotY = 0f;
+            var visible = true;
+
+            var hasGroup = !string.IsNullOrEmpty(slot.slotGroup);
+            var pos = Vector3.zero;
+            var found = placementMode == PlacementMode.AuthoredTrack
+                        && hasGroup
+                        && formation.Evaluate(slot.slotGroup, time, out pos, out rotY, out visible);
+            if (found && visible)
+            {
+                // stage coordinates map straight onto world space; which side of the
+                // room is screen-left comes from the concert's own camera track,
+                // because the concert film circles the stage
+                target = new Vector3(pos.x, 0f, pos.z);
+                slot.lastShown = target;
+                slot.hasLastShown = true;
+            }
+            else if (found)
+            {
+                // the concert's "hidden" flag means off the camera's perspective, not
+                // off stage: hold the last spot she was seen at instead of the
+                // origin the hidden keys collapse to
+                if (slot.hasLastShown)
+                {
+                    target = slot.lastShown;
+                }
+            }
+
+            // nobody is ever hidden in the practice room
+            slot.visible = true;
+
+            // the slot follows the concert's authored spot, so the clip's own baked
+            // travel is subtracted out of the body while the feet stay planted
+            member.MoveSlot(target);
+            host.position = target;
+            host.rotation = Quaternion.Euler(0f, rotY, 0f);
+
+            // the concert hides a performer outright when she leaves the shot, and
+            // every mesh belonging to her has to disappear with her
+            member.SetVisible(slot.visible);
+        }
+
+        /// <summary>
+        /// Concert formations occasionally bring two members to nearly the same
+        /// marked spot; spread any pair closer than minDist symmetrically
+        /// around their midpoint so everyone stays individually readable.
+        /// </summary>
+        private void RelaxOverlaps()
+        {
+            const float minDist = 0.6f;
+            var placed = new List<EnsembleSlot>(ensemble.Count);
+            foreach (var s in ensemble)
+            {
+                if (s.member != null && s.member.Instance != null)
+                {
+                    placed.Add(s);
+                }
+            }
+
+            for (var iter = 0; iter < 8; iter++)
+            {
+                var moved = false;
+                for (var i = 0; i < placed.Count; i++)
+                {
+                    for (var j = i + 1; j < placed.Count; j++)
+                    {
+                        var a = placed[i].member.transform.position;
+                        var b = placed[j].member.transform.position;
+                        var dx = b.x - a.x;
+                        var dz = b.z - a.z;
+                        var d = Mathf.Sqrt(dx * dx + dz * dz);
+                        if (d >= minDist)
+                        {
+                            continue;
+                        }
+
+                        var nx = d > 1e-4f ? dx / d : 1f;
+                        var nz = d > 1e-4f ? dz / d : 0f;
+                        var push = (minDist - d) * 0.5f;
+                        placed[i].member.transform.position = new Vector3(a.x - nx * push, a.y, a.z - nz * push);
+                        placed[j].member.transform.position = new Vector3(b.x + nx * push, b.y, b.z + nz * push);
+                        moved = true;
+                    }
+                }
+
+                if (!moved)
+                {
+                    break;
+                }
+            }
+        }
+
+        private void PoseOnMember(GameCharacter member, AnimationClip clip, float clipTime)
+        {
+            if (member == null || member.Instance == null || clip == null)
+            {
+                return;
+            }
+
+            // sample straight onto the real prefab: SampleAnimation resolves each
+            // curve by transform path, so every bond the clip animates is written
+            // regardless of legacy Animation state bookkeeping
+            clip.SampleAnimation(member.Instance, Mathf.Repeat(Mathf.Max(0f, clipTime), clip.length));
+
+            member.CancelRootOffset();
+
+            // the lane layout sets the body position itself, so the slot hold would
+            // pull her back onto her spawn mark
+            if (placementMode != PlacementMode.FixedLane)
+            {
+                member.HoldGround();
+            }
+
+            if (style == PlayStyle.Humanized)
+            {
+                member.FilterPose(member.OrderedNodes, followOmega, jerkLimit, snapNext);
+            }
+
+            {
+                var elbow = FindInDepth(member.Instance.transform, "Elbow_L");
+                if (elbow != null)
+                {
+                    var e = elbow.localRotation.eulerAngles;
+                    Debug.Log($"[dancelab] MEMBERPOSE clip={clip.name} ct={clipTime:F3} " +
+                              $"body={(member.bodyBundleName ?? "?").Substring(member.bodyBundleName.LastIndexOf('/') + 1)} ElbowL=({e.x:F1},{e.y:F1},{e.z:F1})");
+                }
+            }
+
+            // mirroring is a frame-space flip applied to the rendered output; it
+            // must not also negate the model scale, which stacks a second mirror
+            // and turns asymmetric poses backwards
+            member.Instance.transform.localScale = Vector3.one;
+        }
+
+        private int memberPoseLogTick;
+
+        /// <summary>
+        /// Writes the same posed locals onto the real prefab nodes by path.
+        /// </summary>
+        private void CopyToCharacter()
+        {
+            if (character == null || paths == null || rig == null)
+            {
+                return;
+            }
+
+            for (var i = 0; i < paths.Length && i < rig.Length; i++)
+            {
+                if (!character.TryResolveNode(paths[i], out var node) || node == null || rig[i] == null)
+                {
+                    continue;
+                }
+                node.localRotation = rig[i].localRotation;
+                node.localPosition = rig[i].localPosition;
+            }
+        }
+
+        /// <summary>
+        /// When the next segment starts shortly after the current one, blend into it so the
+        /// authored seam becomes a smooth crossing instead of a snap.
+        /// </summary>
+        private float TryBlendAcrossSeam(int index, double clipTime)
+        {
+            var segs = routine.segments;
+            if (index + 1 >= segs.Count || seamBlend <= 0f)
+            {
+                return -1f;
+            }
+
+            var cur = segs[index];
+            var next = segs[index + 1];
+            var curEnd = (cur.start + cur.length) / routine.timelineHz;
+            var lead = curEnd - routineTime;
+
+            if (lead > seamBlend || lead < 0.0)
+            {
+                return -1f;
+            }
+
+            var nextIdx = IndexOfClip(next.clip);
+            if (nextIdx < 0 || clips[nextIdx] == null)
+            {
+                return -1f;
+            }
+
+            var nextTime = ClipTime(routine, next, routineTime + lead);
+            SampleInto(clips[nextIdx], nextTime, proxyB);
+
+            var t = 1f - (float)(lead / seamBlend);
+            return Mathf.Clamp01(Mathf.SmoothStep(0f, 1f, t));
+        }
+
+        /// <summary>
+        /// Turns the authored motion into something a human can follow. Two stages run on
+        /// the fixed step so the result is identical in the player and in the offline
+        /// metric: a critically damped follow that removes the snap, then a per joint
+        /// velocity cap that keeps the fast accents inside a followable range.
+        /// </summary>
+        private Quaternion Humanize(Quaternion current, Quaternion target)
+        {
+            if (snapNext)
+            {
+                snapNext = false;
+                return target;
+            }
+
+            var dt = (float)FixedStep;
+
+            // critically damped follow
+            var omega = followOmega;
+            var alpha = 1f - Mathf.Exp(-omega * dt);
+            var followed = Quaternion.Slerp(current, target, alpha);
+
+            // per joint velocity cap
+            var maxStep = jerkLimit * dt;
+            var angle = Quaternion.Angle(current, followed);
+            if (angle <= maxStep || maxStep <= 0f)
+            {
+                return followed;
+            }
+            return Quaternion.Slerp(current, followed, maxStep / angle);
+        }
+
+        private void SampleInto(AnimationClip clip, double time, GameObject target)
+        {
+            clip.SampleAnimation(target, (float)Math.Max(0.0, time));
+        }
+
+        /// <summary>
+        /// The game places the dancer at a stage offset. The practice view wants the dancer
+        /// standing at the origin, so the root's opening translation is cancelled while its
+        /// relative movement over the routine is kept.
+        /// </summary>
+        private void ApplyRootOffset(AnimationClip clip, GameObject proxy)
+        {
+            if (!rootOffsets.ContainsKey(clip.name))
+            {
+                var probe = proxy.transform.Find(RootBone);
+                if (probe == null)
+                {
+                    rootOffsets[clip.name] = Vector3.zero;
+                }
+                else
+                {
+                    clip.SampleAnimation(proxy, 0.0f);
+                    rootOffsets[clip.name] = probe.localPosition;
+                }
+            }
+
+            var root = proxy.transform.Find(RootBone);
+            if (root != null)
+            {
+                root.localPosition = root.localPosition - rootOffsets[clip.name];
+            }
+        }
+
+        /// <summary>Destroys a helper object in both play mode and editor tooling.</summary>
+        private static void Dispose(UnityEngine.Object obj)
+        {
+            if (obj == null)
+            {
+                return;
+            }
+            if (Application.isPlaying)
+            {
+                Destroy(obj);
+            }
+            else
+            {
+                DestroyImmediate(obj);
+            }
+        }
+
+        private int IndexOfClip(string name)
+        {
+            if (clips == null)
+            {
+                return -1;
+            }
+            var needle = name == null ? "" : name.ToLowerInvariant();
+            for (var i = 0; i < clips.Length; i++)
+            {
+                if (clips[i] != null && clips[i].name != null &&
+                    clips[i].name.ToLowerInvariant() == needle)
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private static Quaternion Mirror(Quaternion q)
+        {
+            return new Quaternion(-q.x, q.y, q.z, q.w);
+        }
+    }
+}

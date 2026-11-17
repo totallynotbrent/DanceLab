@@ -1,0 +1,456 @@
+{
+ "routine": "1081_1st",
+ "timelineHz": 60.0,
+ "segmentFrames": 7684,
+ "members": [
+  {
+   "positionId": 1,
+   "charaId": 1077,
+   "bodyBundle": "3d/chara/body/bdy1077_00/pfb_bdy1077_00",
+   "dressId": 107701,
+   "color": "ea5bc0",
+   "sequenceIndex": 0,
+   "clip": "anm_liv_son1081_1st",
+   "slotGroup": "center",
+   "fallbackX": 0.0,
+   "fallbackZ": 0.0,
+   "segments": [
+    {
+     "clip": "anm_liv_son1081_1st",
+     "start": 0,
+     "length": 1206,
+     "head": 0,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st_c01_b",
+     "start": 1206,
+     "length": 414,
+     "head": 30,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st",
+     "start": 1620,
+     "length": 1584,
+     "head": 1622,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st_c02_b",
+     "start": 3204,
+     "length": 429,
+     "head": 34,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st",
+     "start": 3633,
+     "length": 1828,
+     "head": 3637,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st",
+     "start": 5461,
+     "length": 32,
+     "head": 5473,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st",
+     "start": 5493,
+     "length": 73,
+     "head": 5499,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st_outro01",
+     "start": 5566,
+     "length": 85,
+     "head": 61,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st_outro01",
+     "start": 5651,
+     "length": 210,
+     "head": 170,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st_outro02",
+     "start": 5861,
+     "length": 255,
+     "head": 186,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st_outro03",
+     "start": 6116,
+     "length": 85,
+     "head": 162,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st_outro03",
+     "start": 6201,
+     "length": 139,
+     "head": 85,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st_outro04_run",
+     "start": 6340,
+     "length": 144,
+     "head": 142,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_1st_outro04",
+     "start": 6484,
+     "length": 1200,
+     "head": 287,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    }
+   ]
+  },
+  {
+   "positionId": 2,
+   "charaId": 1033,
+   "bodyBundle": "3d/chara/body/bdy1033_00/pfb_bdy1033_00",
+   "dressId": 103301,
+   "color": "3865A1",
+   "sequenceIndex": 1,
+   "clip": "anm_liv_son1081_2nd",
+   "slotGroup": "left1",
+   "fallbackX": -1.6,
+   "fallbackZ": 0.0,
+   "segments": [
+    {
+     "clip": "anm_liv_son1081_2nd",
+     "start": 0,
+     "length": 3206,
+     "head": 0,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_2nd_c02_b",
+     "start": 3206,
+     "length": 429,
+     "head": 34,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_2nd_c03",
+     "start": 3635,
+     "length": 50,
+     "head": 88,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_2nd",
+     "start": 3685,
+     "length": 1777,
+     "head": 3688,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_2nd",
+     "start": 5462,
+     "length": 32,
+     "head": 5442,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_2nd",
+     "start": 5494,
+     "length": 73,
+     "head": 5499,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_2nd_outro01",
+     "start": 5567,
+     "length": 164,
+     "head": 81,
+     "speed": 1.2000000476837158,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_2nd_outro02",
+     "start": 5731,
+     "length": 387,
+     "head": 54,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_2nd_outro03",
+     "start": 6118,
+     "length": 85,
+     "head": 182,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_2nd_outro03",
+     "start": 6203,
+     "length": 139,
+     "head": 124,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_2nd_outro04",
+     "start": 6342,
+     "length": 1200,
+     "head": 142,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    }
+   ]
+  },
+  {
+   "positionId": 3,
+   "charaId": 1015,
+   "bodyBundle": "3d/chara/body/bdy1015_00/pfb_bdy1015_00",
+   "dressId": 101501,
+   "color": "F271C4",
+   "sequenceIndex": 2,
+   "clip": "anm_liv_son1081_3rd",
+   "slotGroup": "right1",
+   "fallbackX": 1.6,
+   "fallbackZ": 0.0,
+   "segments": [
+    {
+     "clip": "anm_liv_son1081_3rd",
+     "start": 0,
+     "length": 1206,
+     "head": 0,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd_c01_b",
+     "start": 1206,
+     "length": 414,
+     "head": 30,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd",
+     "start": 1620,
+     "length": 1584,
+     "head": 1622,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd_c02_b",
+     "start": 3204,
+     "length": 429,
+     "head": 34,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd_c03",
+     "start": 3633,
+     "length": 50,
+     "head": 88,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd",
+     "start": 3683,
+     "length": 1777,
+     "head": 3688,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd",
+     "start": 5460,
+     "length": 32,
+     "head": 5447,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd",
+     "start": 5492,
+     "length": 73,
+     "head": 5499,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd_outro01",
+     "start": 5565,
+     "length": 164,
+     "head": 68,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd_outro02",
+     "start": 5729,
+     "length": 387,
+     "head": 54,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd_outro03",
+     "start": 6116,
+     "length": 155,
+     "head": 162,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd_outro03",
+     "start": 6271,
+     "length": 69,
+     "head": 160,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_3rd_outro04",
+     "start": 6340,
+     "length": 1200,
+     "head": 142,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    }
+   ]
+  },
+  {
+   "positionId": 4,
+   "charaId": 1058,
+   "bodyBundle": "3d/chara/body/bdy1058_00/pfb_bdy1058_00",
+   "dressId": 105801,
+   "color": "46449B",
+   "sequenceIndex": 3,
+   "clip": "anm_liv_son1081_l",
+   "slotGroup": "left2",
+   "fallbackX": -3.0,
+   "fallbackZ": 0.0,
+   "segments": [
+    {
+     "clip": "anm_liv_son1081_l",
+     "start": 0,
+     "length": 5572,
+     "head": 0,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_l",
+     "start": 5572,
+     "length": 2000,
+     "head": 5573,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    }
+   ]
+  },
+  {
+   "positionId": 5,
+   "charaId": 1006,
+   "bodyBundle": "3d/chara/body/bdy1006_00/pfb_bdy1006_00",
+   "dressId": 100601,
+   "color": "3A7AD2",
+   "sequenceIndex": 3,
+   "clip": "anm_liv_son1081_l",
+   "slotGroup": "right2",
+   "fallbackX": 3.0,
+   "fallbackZ": 0.0,
+   "segments": [
+    {
+     "clip": "anm_liv_son1081_l",
+     "start": 0,
+     "length": 5572,
+     "head": 0,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    },
+    {
+     "clip": "anm_liv_son1081_l",
+     "start": 5572,
+     "length": 2000,
+     "head": 5573,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    }
+   ]
+  }
+ ],
+ "formationResource": "formation_1081"
+}

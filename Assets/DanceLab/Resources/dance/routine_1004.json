@@ -1,0 +1,19 @@
+{
+ "id": "1004_1st",
+ "timelineHz": 60.0,
+ "castResource": "cast_1004",
+ "segments": [
+  {
+   "clip": "anm_liv_son1004_1st",
+   "start": 0,
+   "length": 7360,
+   "head": 0,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  }
+ ],
+ "formationResource": "formation_1004"
+}

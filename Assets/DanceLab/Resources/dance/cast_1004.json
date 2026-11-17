@@ -1,0 +1,123 @@
+{
+ "routine": "1004_1st",
+ "timelineHz": 60.0,
+ "segmentFrames": 7360,
+ "members": [
+  {
+   "positionId": 1,
+   "charaId": 1001,
+   "bodyBundle": "3d/chara/body/bdy1001_00/pfb_bdy1001_00",
+   "dressId": 100101,
+   "color": "EE6DCB",
+   "sequenceIndex": 0,
+   "clip": "anm_liv_son1004_1st",
+   "slotGroup": "center",
+   "fallbackX": 0.0,
+   "fallbackZ": 0.0,
+   "segments": [
+    {
+     "clip": "anm_liv_son1004_1st",
+     "start": 0,
+     "length": 7360,
+     "head": 0,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    }
+   ]
+  },
+  {
+   "positionId": 2,
+   "charaId": 1002,
+   "bodyBundle": "3d/chara/body/bdy1002_00/pfb_bdy1002_00",
+   "dressId": 100201,
+   "color": "29BD70",
+   "sequenceIndex": 1,
+   "clip": "anm_liv_son1004_2nd",
+   "slotGroup": "left1",
+   "fallbackX": -1.6,
+   "fallbackZ": 0.0,
+   "segments": [
+    {
+     "clip": "anm_liv_son1004_2nd",
+     "start": 0,
+     "length": 7360,
+     "head": 0,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    }
+   ]
+  },
+  {
+   "positionId": 3,
+   "charaId": 1003,
+   "bodyBundle": "3d/chara/body/bdy1003_00/pfb_bdy1003_00",
+   "dressId": 100301,
+   "color": "3376D2",
+   "sequenceIndex": 2,
+   "clip": "anm_liv_son1004_3rd",
+   "slotGroup": "right1",
+   "fallbackX": 1.6,
+   "fallbackZ": 0.0,
+   "segments": [
+    {
+     "clip": "anm_liv_son1004_3rd",
+     "start": 0,
+     "length": 7360,
+     "head": 0,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    }
+   ]
+  },
+  {
+   "positionId": 4,
+   "charaId": 1007,
+   "bodyBundle": "3d/chara/body/bdy1007_00/pfb_bdy1007_00",
+   "dressId": 100701,
+   "color": "DA3C57",
+   "sequenceIndex": 3,
+   "clip": "anm_liv_son1004_l",
+   "slotGroup": "left2",
+   "fallbackX": -3.0,
+   "fallbackZ": 0.0,
+   "segments": [
+    {
+     "clip": "anm_liv_son1004_l",
+     "start": 0,
+     "length": 7360,
+     "head": 0,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    }
+   ]
+  },
+  {
+   "positionId": 5,
+   "charaId": 1013,
+   "bodyBundle": "3d/chara/body/bdy1013_00/pfb_bdy1013_00",
+   "dressId": 101301,
+   "color": "00B5BE",
+   "sequenceIndex": 4,
+   "clip": "anm_liv_son1004_r",
+   "slotGroup": "right2",
+   "fallbackX": 3.0,
+   "fallbackZ": 0.0,
+   "segments": [
+    {
+     "clip": "anm_liv_son1004_r",
+     "start": 0,
+     "length": 7360,
+     "head": 0,
+     "speed": 1.0,
+     "loop": false,
+     "useSecondMotion": true
+    }
+   ]
+  }
+ ],
+ "formationResource": "formation_1004"
+}

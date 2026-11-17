@@ -1,0 +1,1142 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using UnityEngine;
+
+namespace DanceLab.Runtime
+{
+    /// <summary>
+    /// Loads a real game character from the local install and prepares it to wear the
+    /// decoded dance clips. The character's own prefab supplies the mesh, the skinning
+    /// and the rest pose; the clips drive the transforms underneath it.
+    /// </summary>
+    public class GameCharacter : MonoBehaviour
+    {
+        /// <summary>Prefab bundle name of the body this character uses.</summary>
+        public string bodyBundleName = "3d/chara/body/bdy0001_00/pfb_bdy0001_00_01_0_0_0";
+        /// <summary>The game's chara id (1001 etc.), taken from the cast definition.</summary>
+        public int characterId;
+
+        /// <summary>Where the game data lives on this machine.</summary>
+        public string dataRoot =
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) +
+            "/Umamusume/umamusume_Data/Persistent";
+
+        private void Awake()
+        {
+            var overrideRoot = System.Environment.GetEnvironmentVariable("DANCE_DATA_ROOT");
+            if (!string.IsNullOrEmpty(overrideRoot))
+            {
+                dataRoot = overrideRoot;
+            }
+        }
+
+        /// <summary>The instantiated game prefab, parented under this object.</summary>
+        public GameObject Instance { get; private set; }
+
+        /// <summary>The animation component that plays the dance clips.</summary>
+        public Animation Animator { get; private set; }
+
+        /// <summary>The transform the clip curves bind to, named Position in the game rig.</summary>
+        public Transform BindRoot { get; private set; }
+
+        private readonly Dictionary<string, Transform> boundNodes = new Dictionary<string, Transform>();
+        private readonly Dictionary<string, AnimationClip> boundClips = new Dictionary<string, AnimationClip>();
+        private readonly Dictionary<string, Quaternion> smoothed = new Dictionary<string, Quaternion>();
+        private Vector3 rootOffset;
+        private bool rootOffsetCaptured;
+
+        /// <summary>The prefab nodes our decoded rig paths map onto.</summary>
+        public Dictionary<string, Transform> RealNodes { get; private set; } =
+            new Dictionary<string, Transform>();
+
+        /// <summary>The bound nodes in parent first order, for the pose filter.</summary>
+        public List<KeyValuePair<string, Transform>> OrderedNodes { get; } = new List<KeyValuePair<string, Transform>>();
+
+        /// <summary>
+        /// Instantiates the character prefab from the local game install. Returns false
+        /// when the install or the bundle is not present, leaving the lab usable with
+        /// the proxy skeleton instead.
+        /// </summary>
+        public bool Load()
+        {
+            var metaPath = Path.Combine(dataRoot, "meta");
+            if (!File.Exists(metaPath))
+            {
+                Debug.LogWarning($"[dancelab] game meta database not found at {metaPath}, staying on the proxy rig");
+                return false;
+            }
+
+            using (var meta = GameMetaReader.MetaDb.Open(metaPath))
+            {
+                if (meta == null)
+                {
+                    return false;
+                }
+
+                var row = meta.Lookup(bodyBundleName);
+                if (row == null && !string.IsNullOrEmpty(bodyBundleName))
+                {
+                    // the manifest spells some bundles lower-case and the db keeps the
+                    // original casing, so fall back to a case-insensitive match
+                    row = meta.Lookup(bodyBundleName.ToLowerInvariant());
+                }
+                if (row == null && !string.IsNullOrEmpty(bodyBundleName))
+                {
+                    row = meta.Lookup(bodyBundleName.Replace("/bdy", "/Bdy"));
+                }
+                if (row == null)
+                {
+                    Debug.LogWarning($"[dancelab] body bundle not in the meta database: {bodyBundleName}");
+                    return false;
+                }
+
+                // the shader bundle has to be open before any material, otherwise the
+                // game's materials resolve to unity's magenta error shader.
+                LoadGameShaders(meta);
+
+                // the game's body prefabs reference their materials in other bundles, so
+                // those prerequisites must be open before the body loads or every
+                // material slot comes back null.
+                LoadPrerequisites(meta, row);
+
+                var bundle = GameMetaReader.OpenBundle(row, dataRoot);
+                if (bundle == null)
+                {
+                    return false;
+                }
+
+                var prefabName = FindPrefab(bundle);
+                if (prefabName == null)
+                {
+                    Debug.LogWarning("[dancelab] no prefab inside the body bundle");
+                    bundle.Unload(false);
+                    return false;
+                }
+
+                var prefab = bundle.LoadAsset<GameObject>(prefabName);
+                if (prefab == null)
+                {
+                    bundle.Unload(false);
+                    return false;
+                }
+
+                Instance = Instantiate(prefab);
+                // the name must stay as the prefab shipped: legacy clip bindings are
+                // rooted at it, and renaming the instance unbinds every curve
+                Instance.transform.SetParent(transform, false);
+                ForceKnownMaterials(Instance);
+                AttachHead(meta, characterId > 0 ? characterId : CharaIdFromBody(bodyBundleName));
+                Debug.Log($"[dancelab] loaded character prefab {prefabName}");
+            }
+
+            BindRoot = Instance.transform.Find("Position");
+            if (BindRoot == null)
+            {
+                Debug.LogWarning("[dancelab] character prefab has no Position transform");
+                return false;
+            }
+
+            Animator = Instance.GetComponent<Animation>();
+            if (Animator == null)
+            {
+                Animator = Instance.AddComponent<Animation>();
+            }
+            Animator.playAutomatically = false;
+
+            IndexBoundNodes(BindRoot);
+            ReportSkinStructure();
+
+            // the game prefab faces +Z natively, the same convention the concert
+            // formation track assumes, so no compensating spin is applied here
+            Instance.transform.rotation = Quaternion.identity;
+
+            foreach (var skinned in Instance.GetComponentsInChildren<SkinnedMeshRenderer>())
+            {
+                skinned.updateWhenOffscreen = true;
+                skinned.forceMatrixRecalculationPerRender = true;
+            }
+
+            Debug.Log($"[dancelab] character ready, {boundNodes.Count} bind nodes indexed");
+            ReportRenderState();
+            return true;
+        }
+
+        /// <summary>
+        /// Reports what the renderers look like before the first frame, so a blank
+        /// stage can be traced to a missing shader, a hidden mesh or an empty skin.
+        /// </summary>
+        private void ReportRenderState()
+        {
+            foreach (var r in Instance.GetComponentsInChildren<Renderer>(true))
+            {
+                var smr = r as SkinnedMeshRenderer;
+                var desc = $"[dancelab] RS {r.GetType().Name} '{r.name}' enabled={r.enabled}";
+                if (smr != null)
+                {
+                    desc += $" verts={(smr.sharedMesh == null ? -1 : smr.sharedMesh.vertexCount)}";
+                    desc += $" vis={smr.isVisible}";
+                    desc += $" bounds={smr.localBounds.size}";
+                    desc += $" skinOk={(smr.bones == null ? -1 : smr.bones.Length)}";
+                }
+
+                var mats = r.sharedMaterials;
+                desc += $" mats={mats.Length}";
+                foreach (var m in mats)
+                {
+                    if (m == null)
+                    {
+                        desc += " NULLMAT";
+                        continue;
+                    }
+
+                    var sh = m.shader;
+                    var shName = sh == null ? "NOSHADER" : sh.name;
+                    var col = m.HasProperty("_BaseColor") ? m.GetColor("_BaseColor").ToString()
+                        : (m.HasProperty("_Color") ? m.GetColor("_Color").ToString() : "-");
+                    var tex = m.HasProperty("_MainTex") ? (m.GetTexture("_MainTex") == null ? "NOTEX" : "TEX") : "-";
+                    desc += $" [{m.name}|{shName}|{col}|{tex}]";
+
+                    if (sh != null)
+                    {
+                        var props = new System.Text.StringBuilder();
+                        for (var pi = 0; pi < sh.GetPropertyCount(); pi++)
+                        {
+                            var pn = sh.GetPropertyName(pi);
+                            var pt = sh.GetPropertyType(pi);
+                            string pv = "";
+                            try
+                            {
+                                if (pt == UnityEngine.Rendering.ShaderPropertyType.Texture)
+                                {
+                                    pv = m.GetTexture(pn) == null ? "-" : m.GetTexture(pn).name;
+                                }
+                            }
+                            catch
+                            {
+                                pv = "?";
+                            }
+
+                            props.Append($"{pn}:{pt}:{pv} ");
+                        }
+
+                        desc += $" PROPS[{props}]";
+                    }
+                }
+
+                Debug.Log(desc);
+            }
+        }
+
+        /// <summary>
+        /// Opens the game's shader bundle once, so the character materials resolve to
+        /// the game's own shaders instead of unity's magenta error shader.
+        /// </summary>
+        private static AssetBundle gameShaderBundle;
+
+        private void LoadGameShaders(GameMetaReader.MetaDb meta)
+        {
+            if (gameShaderBundle != null)
+            {
+                return;
+            }
+
+            var shaderRow = meta.Lookup("shader");
+            if (shaderRow == null)
+            {
+                Debug.LogWarning("[dancelab] shader bundle not in the meta database");
+                return;
+            }
+
+            gameShaderBundle = GameMetaReader.OpenBundle(shaderRow, dataRoot);
+            if (gameShaderBundle == null)
+            {
+                Debug.LogWarning("[dancelab] shader bundle did not open");
+                return;
+            }
+
+            Debug.Log($"[dancelab] shader bundle loaded: {gameShaderBundle.GetAllAssetNames().Length} assets");
+        }
+
+        /// <summary>Pulls the chara id (e.g. 1001) out of a bdy1001_00-style bundle name.</summary>
+        private static int CharaIdFromBody(string bundleName)
+        {
+            if (string.IsNullOrEmpty(bundleName)) return 0;
+            var m = System.Text.RegularExpressions.Regex.Match(bundleName, @"(\d{3,5})");
+            return m.Success && int.TryParse(m.Groups[1].Value, out var id) ? id : 0;
+        }
+
+        /// <summary>
+        /// Merges the character's head prefab (chr{id}_00) onto the body skeleton, the
+        /// UV2 stage_loader.attach_head path: remap the head's skinned bones onto the
+        /// body's bones by name, reparent survivors, destroy the duplicates.
+        /// </summary>
+        private void AttachHead(GameMetaReader.MetaDb meta, int charaId)
+        {
+            if (charaId <= 0 || Instance == null)
+            {
+                Debug.LogWarning($"[dancelab] no head attach: charaId={charaId} instance={(Instance == null ? "null" : "ok")}");
+                return;
+            }
+
+            var headName = $"3d/chara/head/chr{charaId}_00/pfb_chr{charaId}_00";
+            var row = meta.Lookup(headName) ?? meta.Lookup(headName.ToLowerInvariant());
+            if (row == null)
+            {
+                Debug.LogWarning($"[dancelab] no head bundle row {headName}");
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(row.prereq))
+                LoadPrerequisites(meta, row);
+
+            var bundle = GameMetaReader.OpenBundle(row, dataRoot);
+            if (bundle == null)
+            {
+                Debug.LogWarning($"[dancelab] head bundle did not open: {headName}");
+                return;
+            }
+
+            var prefabName = FindPrefab(bundle);
+            var prefab = prefabName == null ? null : bundle.LoadAsset<GameObject>(prefabName);
+            if (prefab == null)
+            {
+                Debug.LogWarning($"[dancelab] head LoadAsset null: {headName}");
+                return;
+            }
+
+            var head = Instantiate(prefab);
+            int headRenderers = head.GetComponentsInChildren<Renderer>(true).Length;
+
+            var bodyBones = new Dictionary<string, Transform>();
+            foreach (var smr in Instance.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                foreach (var b in smr.bones)
+                    if (b != null && !bodyBones.ContainsKey(b.name)) bodyBones[b.name] = b;
+
+            var replaced = new List<Transform>();
+            int remappedTotal = 0, kept = 0;
+            foreach (var skin in head.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            {
+                if (skin.rootBone != null && bodyBones.TryGetValue(skin.rootBone.name, out var newRoot))
+                    skin.rootBone = newRoot;
+                var remapped = new Transform[skin.bones.Length];
+                for (int i = 0; i < remapped.Length; i++)
+                {
+                    var src = skin.bones[i];
+                    if (src != null && bodyBones.TryGetValue(src.name, out var tgt))
+                    {
+                        remapped[i] = tgt;
+                        src.position = tgt.position;
+                        while (src.childCount > 0) src.GetChild(0).SetParent(tgt);
+                        if (!replaced.Contains(src)) replaced.Add(src);
+                        remappedTotal++;
+                    }
+                    else
+                    {
+                        remapped[i] = src;
+                        if (src != null) kept++;
+                    }
+                }
+                skin.bones = remapped;
+            }
+
+            while (head.transform.childCount > 0)
+                head.transform.GetChild(0).SetParent(Instance.transform);
+            foreach (var dead in replaced)
+                if (dead != null) Destroy(dead.gameObject);
+            Destroy(head);
+
+            ForceKnownMaterials(Instance);
+            Debug.Log($"[dancelab] head merged chr{charaId}_00: {headRenderers} renderers, {remappedTotal} bones remapped, {kept} kept, body skeleton {bodyBones.Count}");
+        }
+
+        /// <summary>
+        /// Opens the prerequisite bundles a body asset declares, so the material
+        /// externals it points at resolve when the body is instantiated.
+        /// </summary>
+        private void LoadPrerequisites(GameMetaReader.MetaDb meta, GameMetaReader.AssetRow row)
+        {
+            if (row == null || string.IsNullOrEmpty(row.prereq))
+            {
+                return;
+            }
+
+            var loaded = new HashSet<string>();
+            foreach (var name in row.prereq.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            {
+                LoadPrerequisiteBundle(meta, name.Trim(), loaded, 0);
+            }
+        }
+
+        /// <summary>
+        /// Opens one prerequisite bundle and the prerequisites it declares in turn,
+        /// because a material bundle points at its textures through another level.
+        /// </summary>
+        private void LoadPrerequisiteBundle(
+            GameMetaReader.MetaDb meta, string name, HashSet<string> loaded, int depth)
+        {
+            if (depth > 4 || string.IsNullOrEmpty(name) || !loaded.Add(name))
+            {
+                return;
+            }
+
+            var prereqRow = meta.Lookup(name) ?? meta.Lookup(name.ToLowerInvariant());
+            if (prereqRow == null)
+            {
+                Debug.LogWarning($"[dancelab] prerequisite bundle missing from the meta database: {name}");
+                return;
+            }
+
+            var bundle = GameMetaReader.OpenBundle(prereqRow, dataRoot);
+            if (bundle == null)
+            {
+                Debug.LogWarning($"[dancelab] prerequisite bundle did not open: {name}");
+                return;
+            }
+
+            Debug.Log($"[dancelab] prerequisite bundle loaded: {name}");
+
+            if (!string.IsNullOrEmpty(prereqRow.prereq))
+            {
+                foreach (var nested in prereqRow.prereq.Split(';', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    LoadPrerequisiteBundle(meta, nested.Trim(), loaded, depth + 1);
+                }
+            }
+        }
+
+        /// <summary>Tints each cast member by its outfit colour when supplied.</summary>
+        public Color outfitTint = Color.white;
+        public bool useOutfitTint;
+
+        /// <summary>
+        /// Swaps every renderer material on the character for the project material that
+        /// provably ships in the standalone player, since the game's toon shaders are
+        /// stripped from this build.
+        /// </summary>
+        private void ForceKnownMaterials(GameObject instance)
+        {
+            Material fallback = Resources.Load<Material>("boneproxy");
+            if (fallback == null)
+            {
+                Debug.LogWarning("[dancelab] no boneproxy material found in Resources");
+                return;
+            }
+
+            // the race kit splits the body mesh into hair, skin, torso and hips so
+            // the costume can be painted on the real geometry
+            var skin = new Material(fallback);
+            skin.color = new Color(0.98f, 0.82f, 0.74f);
+            var hair = new Material(fallback);
+            hair.color = new Color(0.26f, 0.18f, 0.14f);
+            var top = new Material(fallback);
+            top.color = new Color(0.94f, 0.94f, 0.96f);
+            var shorts = new Material(fallback);
+            shorts.color = useOutfitTint ? outfitTint : new Color(0.20f, 0.22f, 0.28f);
+            var kit = new[] { skin, hair, top, shorts };
+
+            var report = new List<string>();
+            var realMaterials = 0;
+            foreach (var renderer in instance.GetComponentsInChildren<Renderer>())
+            {
+                var mats = renderer.sharedMaterials;
+                for (var i = 0; i < mats.Length; i++)
+                {
+                    var original = mats[i];
+                    report.Add($"{renderer.gameObject.name}[{i}] {(original == null ? "<null>" : original.name)}");
+
+                    if (original != null)
+                    {
+                        // the game's own material resolved, so keep its texture and tint
+                        // the colour channels the game would have driven from code.
+                        realMaterials++;
+
+                        // the game material already carries the costume's texture and
+                        // the colour the dress row recorded, so it is left alone
+                        continue;
+                    }
+
+                    // the slot stayed empty, so fall back to the region's flat colour
+                    mats[i] = new Material(fallback);
+                }
+
+                renderer.sharedMaterials = mats;
+            }
+
+            if (realMaterials == 0)
+            {
+                // no material survived, so the geometry itself carries the costume
+                foreach (var renderer in instance.GetComponentsInChildren<Renderer>())
+                {
+                    RaceKitBuilder.Apply(renderer, kit);
+                }
+            }
+            else
+            {
+                Debug.Log($"[dancelab] {realMaterials} game materials resolved on the character");
+            }
+
+            var reportPath = System.Environment.GetEnvironmentVariable("DANCE_LOG_MATERIALS");
+            if (!string.IsNullOrEmpty(reportPath))
+            {
+                System.IO.File.AppendAllLines(reportPath, report);
+            }
+        }
+
+        /// <summary>
+        /// Picks the colour for one material, keeping skin and hair natural while the
+        /// costume areas carry the character's own separating colour.
+        /// </summary>
+        private static Color RegionColour(string materialName, Color tint)
+        {
+            var name = (materialName ?? string.Empty).ToLowerInvariant();
+            if (name.Contains("hair"))
+            {
+                return new Color(0.28f, 0.20f, 0.16f);
+            }
+
+            if (name.Contains("skin") || name.Contains("body") ||
+                name.Contains("face") || name.Contains("neck"))
+            {
+                return new Color(0.98f, 0.82f, 0.74f);
+            }
+
+            if (name.Contains("eye"))
+            {
+                return new Color(0.12f, 0.10f, 0.10f);
+            }
+
+            return tint;
+        }
+
+        /// <summary>
+        /// Loads the game's own motion clips for one song part from the local install.
+        /// These are the shipped clips, so their curve bindings match the character
+        /// prefab exactly.
+        /// </summary>
+        /// <summary>
+        /// Loads every motion clip the install ships for a song part. The gameplay
+        /// variants (_ac_b and friends) live inside the base bundle, so the whole
+        /// bundle is harvested rather than looked up clip by clip.
+        /// </summary>
+        public Dictionary<string, AnimationClip> LoadSongClips(IEnumerable<string> clipNames)
+        {
+            var loaded = new Dictionary<string, AnimationClip>();
+            if (!File.Exists(Path.Combine(dataRoot, "meta")))
+            {
+                return loaded;
+            }
+
+            var parts = new HashSet<string>();
+            var shorts = new HashSet<string>();
+            foreach (var clipName in clipNames)
+            {
+                // the song part is spelled out inside the clip name, e.g. anm_liv_son1004_1st
+                var songPart = "son1001";
+                if (clipName.Contains("/"))
+                {
+                    songPart = clipName.Substring(0, clipName.IndexOf('/'));
+                }
+                else
+                {
+                    var parsed = System.Text.RegularExpressions.Regex.Match(clipName, @"son\d+");
+                    if (parsed.Success)
+                    {
+                        songPart = parsed.Value;
+                    }
+                }
+
+                parts.Add(songPart);
+                shorts.Add(clipName.Substring(clipName.LastIndexOf('/') + 1));
+            }
+
+            using (var meta = GameMetaReader.MetaDb.Open(Path.Combine(dataRoot, "meta")))
+            {
+                if (meta == null)
+                {
+                    return loaded;
+                }
+
+                foreach (var songPart in parts)
+                {
+                    var bases = new HashSet<string>();
+                    foreach (var shortName in shorts)
+                    {
+                        var lowered = shortName.ToLowerInvariant();
+                        if (lowered.StartsWith("anm_liv_" + songPart))
+                        {
+                            bases.Add(lowered);
+                        }
+                    }
+
+                    foreach (var bundleBase in bases)
+                    {
+                        var row = meta.Lookup($"3d/motion/live/body/{songPart}/{bundleBase}") ??
+                                  meta.Lookup($"3d/motion/live/body/{songPart}/{bundleBase.ToUpperInvariant()}");
+                        if (row == null)
+                        {
+                            continue;
+                        }
+
+                        var bundle = GameMetaReader.OpenBundle(row, dataRoot);
+                        if (bundle == null)
+                        {
+                            continue;
+                        }
+
+                        foreach (var asset in bundle.GetAllAssetNames())
+                        {
+                            var clip = bundle.LoadAsset<AnimationClip>(asset);
+                            if (clip != null)
+                            {
+                                loaded[clip.name] = clip;
+                            }
+                        }
+                        bundle.Unload(false);
+                    }
+                }
+            }
+
+            Debug.Log($"[dancelab] game motion clips loaded: {loaded.Count}");
+            foreach (var kv in loaded)
+            {
+                Debug.Log($"[dancelab] GAMECLIP {kv.Key} len={kv.Value.length:F3}s frames={kv.Value.frameRate}");
+            }
+            return loaded;
+        }
+
+        /// <summary>Binds one legacy animation clip to the character.</summary>
+        public void BindClip(AnimationClip clip)
+        {
+            if (clip == null || Animator == null)
+            {
+                return;
+            }
+
+            if (!Animator.GetClip(clip.name))
+            {
+                Animator.AddClip(clip, clip.name);
+            }
+            boundClips[clip.name] = clip;
+        }
+
+        /// <summary>
+        /// <summary>Reports what the shipped prefab skins are made of.</summary>
+        private void ReportSkinStructure()
+        {
+            var renderers = Instance.GetComponentsInChildren<Renderer>();
+            Debug.Log($"[dancelab] SKININFO renderers={renderers.Length}");
+            foreach (var r in renderers)
+            {
+                var smr = r as SkinnedMeshRenderer;
+                if (smr == null)
+                {
+                    var mf = r.GetComponent<MeshFilter>();
+                    Debug.Log($"[dancelab] SKININFO renderer={r.GetType().Name} name={r.gameObject.name} " +
+                              $"verts={(mf != null && mf.sharedMesh != null ? mf.sharedMesh.vertexCount : 0)}");
+                    continue;
+                }
+
+                Debug.Log($"[dancelab] SKININFO skinned name={smr.gameObject.name} bones={smr.bones.Length} " +
+                          $"root={(smr.rootBone != null ? smr.rootBone.name : "null")} " +
+                          $"verts={(smr.sharedMesh != null ? smr.sharedMesh.vertexCount : 0)}");
+                for (var i = 0; i < System.Math.Min(16, smr.bones.Length); i++)
+                {
+                    var b = smr.bones[i];
+                    Debug.Log($"[dancelab] SKININFO   bone[{i}] {(b != null ? b.name : "null")}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Maps our decoded rig paths onto the shipped prefab's nodes by suffix match.
+        /// The prefab nests the same bone names under its own bundle root, so the tail
+        /// of each path identifies the same joint.
+        /// </summary>
+        public Dictionary<string, Transform> MapRealNodes(IList<string> ourPaths)
+        {
+            var mapping = new Dictionary<string, Transform>();
+            if (ourPaths == null || BindRoot == null)
+            {
+                return mapping;
+            }
+
+            // only the nodes the skin actually deforms can carry a pose, so build the
+            // lookup from the renderer's own bone list rather than the whole hierarchy
+            var byTail = new Dictionary<string, Transform>();
+            foreach (var renderer in BindRoot.GetComponentsInChildren<SkinnedMeshRenderer>())
+            {
+                foreach (var bone in renderer.bones)
+                {
+                    if (bone == null)
+                    {
+                        continue;
+                    }
+                    var tail = TailOf(PathWithin(BindRoot, bone));
+                    if (!byTail.ContainsKey(tail))
+                    {
+                        byTail[tail] = bone;
+                    }
+                }
+            }
+
+            foreach (var kv in boundNodes)
+            {
+                var tail = TailOf(kv.Key);
+                if (!byTail.ContainsKey(tail))
+                {
+                    byTail[tail] = kv.Value;
+                }
+            }
+
+            foreach (var path in ourPaths)
+            {
+                var tail = TailOf(path);
+                Transform found;
+                if (byTail.TryGetValue(tail, out found))
+                {
+                    mapping[path] = found;
+                }
+            }
+
+            RealNodes = mapping;
+            Debug.Log($"[dancelab] rig paths mapped onto the prefab: {mapping.Count}/{ourPaths.Count}");
+            return mapping;
+        }
+
+        private static string PathWithin(Transform root, Transform node)
+        {
+            var parts = new List<string>();
+            var cur = node;
+            while (cur != null && cur != root)
+            {
+                parts.Insert(0, cur.name);
+                cur = cur.parent;
+            }
+            return string.Join("/", parts.ToArray());
+        }
+
+        private static string TailOf(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                return "";
+            }
+            var slash = path.LastIndexOf('/');
+            return slash < 0 ? path : path.Substring(slash + 1);
+        }
+
+        private Vector3 plantedAnchor;
+        private bool planted;
+        private Vector3 standBaseline;
+        private bool standCaptured;
+        private Bounds cachedBounds;
+        private Vector3 slotPoint;
+        private bool isShown = true;
+        private bool hasSlot;
+
+        /// <summary>
+        /// Pins the animated Position node to one spot. Concert clips bake locomotion
+        /// into this node, so for practice we freeze it at its opening value; assigning
+        /// the absolute anchor every frame cannot accumulate drift.
+        /// </summary>
+        public void CancelRootOffset()
+        {
+            if (BindRoot == null)
+            {
+                return;
+            }
+
+            if (!planted)
+            {
+                plantedAnchor = BindRoot.localPosition;
+                planted = true;
+            }
+
+            BindRoot.localPosition = plantedAnchor;
+        }
+
+        /// <summary>
+        /// Keeps the dancer at one spot in the world. The concert's clips bake
+        /// locomotion into the skeleton, so this takes back only the travel that
+        /// the clip itself carries and leaves the authored stage position in charge.
+        /// </summary>
+        public void HoldGround()
+        {
+            var renderer = Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+            if (renderer == null)
+            {
+                return;
+            }
+
+            cachedBounds = renderer.bounds;
+
+            // with a fixed slot the body is pulled back onto it every frame, so the
+            // clip's baked travel cannot carry her off the line
+            if (hasSlot)
+            {
+                var off = new Vector3(slotPoint.x - cachedBounds.center.x,
+                                      0f,
+                                      slotPoint.z - cachedBounds.center.z);
+                if (off.magnitude > 0.001f)
+                {
+                    Instance.transform.position += off;
+                }
+                return;
+            }
+
+            if (!standCaptured)
+            {
+                standBaseline = cachedBounds.center;
+                standCaptured = true;
+                return;
+            }
+
+            var excess = standBaseline - cachedBounds.center;
+            // a dance bob or lean is a fraction of a metre; walking is metres, so only
+            // the gross travel is undone and the small motion is left alone
+            excess.y = 0f;
+            if (excess.magnitude < 0.02f)
+            {
+                return;
+            }
+
+            Instance.transform.position += excess;
+        }
+
+        /// <summary>The spot this dancer is meant to occupy right now.</summary>
+        public Vector3 CurrentSlot
+        {
+            get { return hasSlot ? slotPoint : Instance.transform.position; }
+        }
+
+        /// <summary>
+        /// Moves the spot this dancer occupies. The caller sets the dance-room
+        /// position from the concert's authored formation track.
+        /// </summary>
+        public void MoveSlot(Vector3 worldPoint)
+        {
+            slotPoint = worldPoint;
+            hasSlot = true;
+        }
+
+        /// <summary>
+        /// Shows or hides this dancer, following the concert's own switch for which
+        /// performers are on stage at this moment.
+        /// </summary>
+        public void SetVisible(bool shown)
+        {
+            if (Instance == null || shown == isShown)
+            {
+                return;
+            }
+
+            isShown = shown;
+            foreach (var r in Instance.GetComponentsInChildren<Renderer>())
+            {
+                r.enabled = shown;
+            }
+        }
+
+        /// <summary>
+        /// Lowest foot bone in world space, or NaN when the rig has no foot bones.
+        /// The offset ankle and toe bones are the ones that reach the floor.
+        /// </summary>
+        public float LowestFootY()
+        {
+            var lowest = float.NaN;
+            foreach (var name in new[] { "Ankle_offset_L", "Ankle_offset_R",
+                                         "Toe_offset_L", "Toe_offset_R" })
+            {
+                var node = FindBone(Instance != null ? Instance.transform : null, name);
+                if (node == null)
+                {
+                    continue;
+                }
+
+                var y = node.position.y;
+                if (float.IsNaN(lowest) || y < lowest)
+                {
+                    lowest = y;
+                }
+            }
+
+            return lowest;
+        }
+
+        /// <summary>
+        /// Direction the body faces, taken from the feet. The sole bones point along
+        /// the body's forward axis, so their horizontal direction says which way the
+        /// dancer looks without guessing an angle.
+        /// </summary>
+        public Vector3 FootForward()
+        {
+            var sum = Vector3.zero;
+            var pairs = new[]
+            {
+                new[] { "Ankle_offset_L", "Toe_offset_L" },
+                new[] { "Ankle_offset_R", "Toe_offset_R" },
+            };
+
+            foreach (var pair in pairs)
+            {
+                var heel = FindBone(Instance != null ? Instance.transform : null, pair[0]);
+                var toe = FindBone(Instance != null ? Instance.transform : null, pair[1]);
+                if (heel == null || toe == null)
+                {
+                    continue;
+                }
+
+                var d = toe.position - heel.position;
+                d.y = 0f;
+                if (d.sqrMagnitude > 0.000001f)
+                {
+                    sum += d.normalized;
+                }
+            }
+
+            return sum.sqrMagnitude > 0.000001f ? sum.normalized : Vector3.forward;
+        }
+
+        /// <summary>
+        /// Puts the lowest foot exactly on the floor line. The correction is
+        /// absolute, so repeated frames cannot accumulate drift, and it lets the
+        /// baked clip motion play without carrying the body through the floor.
+        /// </summary>
+        public void PlantFeet(float floorY)
+        {
+            if (Instance == null)
+            {
+                return;
+            }
+
+            var footY = LowestFootY();
+            if (float.IsNaN(footY))
+            {
+                return;
+            }
+
+            var delta = floorY - footY;
+            if (Mathf.Abs(delta) < 0.0005f)
+            {
+                return;
+            }
+
+            var world = Instance.transform.position;
+            Instance.transform.position =
+                new Vector3(world.x, world.y + delta, world.z);
+        }
+
+        /// <summary>
+        /// Moves the rendered body to one world point and turns it there. The
+        /// wrapper object stays at the origin, so the body's own pose cannot pull
+        /// it off the mark.
+        /// </summary>
+        public void SetWorldPose(Vector3 worldPoint, float yaw)
+        {
+            if (Instance == null)
+            {
+                return;
+            }
+
+            Instance.transform.position = worldPoint;
+            Instance.transform.rotation = Quaternion.Euler(0f, yaw, 0f);
+        }
+
+        /// <summary>
+        /// Snaps the rendered body onto one floor mark, so a clip that bakes
+        /// travel into the skeleton cannot carry the performer off her mark. The
+        /// correction is measured from the drawn body, then reapplied every frame,
+        /// so it cannot accumulate.
+        /// </summary>
+        public bool SnapToFloorMark(Vector3 mark, float floorY)
+        {
+            if (Instance == null)
+            {
+                return false;
+            }
+
+            var renderer = Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+            if (renderer == null)
+            {
+                return false;
+            }
+
+            var bounds = renderer.bounds;
+            var world = Instance.transform.position;
+            var dx = mark.x - bounds.center.x;
+            var dz = mark.z - bounds.center.z;
+            if (Mathf.Abs(dx) > 0.0005f || Mathf.Abs(dz) > 0.0005f)
+            {
+                Instance.transform.position =
+                    new Vector3(world.x + dx, world.y, world.z + dz);
+            }
+
+            var footY = LowestFootY();
+            if (float.IsNaN(footY))
+            {
+                return true;
+            }
+
+            var dy = floorY - footY;
+            if (Mathf.Abs(dy) > 0.0005f)
+            {
+                world = Instance.transform.position;
+                Instance.transform.position =
+                    new Vector3(world.x, world.y + dy, world.z);
+            }
+
+            return true;
+        }
+
+        private static Transform FindBone(Transform root, string name)
+        {
+            if (root == null)
+            {
+                return null;
+            }
+
+            if (root.name == name)
+            {
+                return root;
+            }
+
+            for (var i = 0; i < root.childCount; i++)
+            {
+                var found = FindBone(root.GetChild(i), name);
+                if (found != null)
+                {
+                    return found;
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>Pins this dancer to one spot on the room floor.</summary>
+        public void SetSlot(Vector3 worldPoint)
+        {
+            slotPoint = worldPoint;
+            hasSlot = true;
+        }
+
+        /// <summary>Holds one playable state for a bound clip.</summary>
+        public AnimationState StateFor(string clipName)
+        {
+            if (Animator == null)
+            {
+                return null;
+            }
+
+            var state = Animator[clipName];
+            if (state == null && boundClips.ContainsKey(clipName))
+            {
+                Animator.AddClip(boundClips[clipName], clipName);
+                state = Animator[clipName];
+            }
+            return state;
+        }
+
+        /// <summary>
+        /// Filters the sampled pose toward a followable target, joint by joint, and puts
+        /// the result back on the bones. The filter state is kept across calls so the
+        /// smoothing behaves the same in the player and in the offline meter.
+        /// </summary>
+        public void FilterPose(IList<KeyValuePair<string, Transform>> orderedNodes,
+            float omega, float maxStepDegrees, bool snap)
+        {
+            if (orderedNodes == null)
+            {
+                return;
+            }
+
+            var maxStep = maxStepDegrees * Mathf.Deg2Rad * FixedStep;
+            foreach (var entry in orderedNodes)
+            {
+                var node = entry.Value;
+                if (node == null)
+                {
+                    continue;
+                }
+
+                var target = node.localRotation;
+                if (!smoothed.TryGetValue(entry.Key, out var current))
+                {
+                    smoothed[entry.Key] = target;
+                    continue;
+                }
+
+                var alpha = 1f - Mathf.Exp(-omega * FixedStep);
+                var followed = Quaternion.Slerp(current, target, alpha);
+                var angle = Quaternion.Angle(current, followed);
+                if (!snap && maxStep > 0f && angle > maxStep)
+                {
+                    followed = Quaternion.Slerp(current, followed, maxStep / angle);
+                }
+
+                smoothed[entry.Key] = followed;
+                node.localRotation = followed;
+            }
+        }
+
+        /// <summary>The fixed step the filter runs on.</summary>
+        public const float FixedStep = 1f / 60f;
+
+        /// <summary>
+        /// Samples the character at one clip time, wearing the pose from the bound
+        /// animation state.
+        /// </summary>
+        public void SampleState(AnimationState state, float time)
+        {
+            if (state == null || Animator == null)
+            {
+                return;
+            }
+
+            state.enabled = true;
+            state.weight = 1f;
+            state.time = time;
+            Animator.Sample();
+            state.enabled = false;
+        }
+
+        /// <summary>
+        /// Maps the game clip curve paths onto the live prefab nodes, so a clip that was
+        /// decoded against the shipped prefab lands on the right transform.
+        /// </summary>
+        public bool TryResolveNode(string gamePath, out Transform node)
+        {
+            return boundNodes.TryGetValue(gamePath, out node);
+        }
+
+        private void IndexBoundNodes(Transform root)
+        {
+            boundNodes.Clear();
+            OrderedNodes.Clear();
+            Walk(root, "Position");
+        }
+
+        private void Walk(Transform node, string accumulated)
+        {
+            var path = node.parent == null ? node.name : accumulated;
+            boundNodes[path] = node;
+            OrderedNodes.Add(new KeyValuePair<string, Transform>(path, node));
+            for (var i = 0; i < node.childCount; i++)
+            {
+                Walk(node.GetChild(i), path + "/" + node.GetChild(i).name);
+            }
+        }
+
+        private static string FindPrefab(AssetBundle bundle)
+        {
+            foreach (var name in bundle.GetAllAssetNames())
+            {
+                if (name.EndsWith(".prefab"))
+                {
+                    return name;
+                }
+            }
+            return null;
+        }
+    }
+}

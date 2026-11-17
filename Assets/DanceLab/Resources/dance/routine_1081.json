@@ -1,0 +1,162 @@
+{
+ "id": "1081_1st",
+ "timelineHz": 60.0,
+ "castResource": "cast_1081",
+ "segments": [
+  {
+   "clip": "anm_liv_son1081_1st",
+   "start": 0,
+   "length": 1206,
+   "head": 0,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st_c01_b",
+   "start": 1206,
+   "length": 414,
+   "head": 30,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": true,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st",
+   "start": 1620,
+   "length": 1584,
+   "head": 1622,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st_c02_b",
+   "start": 3204,
+   "length": 429,
+   "head": 34,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": true,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st",
+   "start": 3633,
+   "length": 1828,
+   "head": 3637,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st",
+   "start": 5461,
+   "length": 32,
+   "head": 5473,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st",
+   "start": 5493,
+   "length": 73,
+   "head": 5499,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st_outro01",
+   "start": 5566,
+   "length": 85,
+   "head": 61,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st_outro01",
+   "start": 5651,
+   "length": 210,
+   "head": 170,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st_outro02",
+   "start": 5861,
+   "length": 255,
+   "head": 186,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st_outro03",
+   "start": 6116,
+   "length": 85,
+   "head": 162,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st_outro03",
+   "start": 6201,
+   "length": 139,
+   "head": 85,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st_outro04_run",
+   "start": 6340,
+   "length": 144,
+   "head": 142,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  },
+  {
+   "clip": "anm_liv_son1081_1st_outro04",
+   "start": 6484,
+   "length": 1200,
+   "head": 287,
+   "speed": 1.0,
+   "loop": 0,
+   "useSecondMotion": 1,
+   "hasSecond": false,
+   "hasThird": false
+  }
+ ],
+ "formationResource": "formation_1081"
+}

@@ -1,0 +1,1068 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace DanceLab.Runtime
+{
+    /// <summary>Loads the routine bank and drives the routine driver, feeding local keyboard ui.</summary>
+    public sealed class LabBootstrap : MonoBehaviour
+    {
+        public RoutineDriver driver;
+        public Camera labCamera;
+
+        /// <summary>Scroll-wheel zoom factor; 1 is the auto-framed view.</summary>
+        public float zoomFactor = 1f;
+
+        private Dictionary<string, AnimationClip> clips;
+        private List<Routine> routines;
+        private int routineIndex;
+        private string[] rigPaths;
+        private GUIStyle transportFont;
+        private Transform dancer;
+        private Transform roomRoot;
+        private readonly ConcertCamera concertCamera = new ConcertCamera();
+        private readonly List<GameCharacter> castMembers = new List<GameCharacter>();
+
+        /// <summary>How the practice room frames the stage.</summary>
+        public enum CameraMode
+        {
+            /// <summary>A fixed frontal view that keeps the whole cast in frame.</summary>
+            Static,
+
+            /// <summary>A fixed view that pans sideways with the cast.</summary>
+            LockPan,
+
+            /// <summary>The concert film's own camera track.</summary>
+            Concert,
+        }
+
+        private CameraMode cameraMode = CameraMode.Static;
+
+        /// <summary>True while a deterministic capture owns the camera framing.</summary>
+        public bool cameraOwnedByCapture;
+
+        private void Awake()
+        {
+            // headless capture prioritises throughput over fidelity: cheapest
+            // shadows, no aa, lowest anisotropic level, smallest render scale
+            QualitySettings.shadows = ShadowQuality.Disable;
+            QualitySettings.antiAliasing = 0;
+            QualitySettings.anisotropicFiltering = AnisotropicFiltering.Disable;
+            QualitySettings.realtimeReflectionProbes = false;
+            Application.targetFrameRate = 60;
+
+            RigFactory.LoadRestPose(Resources.Load<TextAsset>("dance/rest_pose"));
+
+            LoadLibrary();
+            LoadBank();
+            SelectRoutineFromEnvironment();
+
+            var rootGo = new GameObject("Dancer");
+            dancer = rootGo.transform;
+            rigPaths = BuildRig(dancer);
+
+            if (driver == null)
+            {
+                driver = rootGo.AddComponent<RoutineDriver>();
+            }
+
+            var table = CollectClips();
+
+            // an ensemble routine brings its own cast, each member on its own body
+            // bundle and its own motion clip, so the single character stands aside
+            var cast = LoadCast(routines[routineIndex]);
+            if (cast != null && cast.members.Length > 0)
+            {
+                driver.character = null;
+                LoadFormation(routines[routineIndex]);
+                LoadConcertCamera(routines[routineIndex]);
+                SpawnCast(cast);
+                driver.Configure(routines[routineIndex], table, dancer, rigPaths);
+                LoadEnsembleClips(cast, table);
+                ApplyStartupOverrides();
+                DanceRoom.Build(roomRoot, RoomHalfWidth(), RoomDepth(), 6f);
+                AimCameraAtCast();
+                ReportCastLayout();
+                MaybeBeginSongTimeCapture();
+                return;
+            }
+
+            var character = rootGo.AddComponent<GameCharacter>();
+            var loaded = character.Load();
+            if (!loaded)
+            {
+                BoneProxyBuilder.Build(dancer, rigPaths);
+            }
+
+            driver.character = loaded ? character : null;
+
+            if (loaded)
+            {
+                // prefer the game's own motion clips: their bindings match the shipped
+                // prefab exactly, unlike the reconstructed ones
+                var wanted = new List<string>();
+                foreach (var s in routines[routineIndex].segments)
+                {
+                    if (!wanted.Contains(s.clip))
+                    {
+                        wanted.Add(s.clip);
+                    }
+                }
+                var gameClips = character.LoadSongClips(wanted);
+                if (gameClips.Count > 0)
+                {
+                    // the decoded clips carry the routine's choreography, so they win;
+                    // the shipped clip for the same name is only the rest pose and stays
+                    // as a fallback for anything we did not decode
+                    var merged = new List<AnimationClip>(table);
+                    foreach (var kv in gameClips)
+                    {
+                        var existing = System.Array.Find(table, c => Normalize(c.name) == Normalize(kv.Key));
+                        if (existing == null)
+                        {
+                            merged.Add(kv.Value);
+                        }
+                    }
+                    table = merged.ToArray();
+                }
+            }
+
+            driver.Configure(routines[routineIndex], table, dancer, rigPaths);
+
+            if (loaded)
+            {
+                character.MapRealNodes(rigPaths);
+                foreach (var clip in table)
+                {
+                    character.BindClip(clip);
+                }
+            }
+
+            ApplyStartupOverrides();
+
+            ReportRigBounds();
+            EnsureCamera(dancer);
+            MaybeBeginSongTimeCapture();
+        }
+
+        // starts the deterministic song-time capture when DANCE_CAP_LEN is set
+        private void MaybeBeginSongTimeCapture()
+        {
+            if (SongTimeCapture.Begin(this) != null)
+            {
+                Debug.Log("[dancelab] song-time capture engaged");
+            }
+        }
+
+        /// <summary>Logs every member's world and screen-projected position once.</summary>
+        private void ReportCastLayout()
+        {
+            if (labCamera == null)
+            {
+                return;
+            }
+
+            foreach (var slot in driver.ensemble)
+            {
+                if (slot.member?.Instance == null)
+                {
+                    continue;
+                }
+                var smr = slot.member.Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+                var wp = smr != null ? smr.bounds.center : slot.member.Instance.transform.position;
+                var sp = labCamera.WorldToScreenPoint(wp);
+                Debug.Log($"[dancelab] LAYOUT clip={slot.clipName} world=({wp.x:F3},{wp.y:F3},{wp.z:F3}) screen=({sp.x:F0},{sp.y:F0})");
+            }
+        }
+
+        /// <summary>Reads the cast resource a routine points at, if it has one.</summary>
+        private CastBlob LoadCast(Routine routine)
+        {
+            if (routine == null || string.IsNullOrEmpty(routine.castResource))
+            {
+                return null;
+            }
+
+            var asset = Resources.Load<TextAsset>("dance/" + routine.castResource);
+            if (asset == null)
+            {
+                Debug.LogWarning($"[dancelab] cast resource '{routine.castResource}' not found");
+                return null;
+            }
+
+            var blob = JsonUtility.FromJson<CastBlob>(asset.text);
+            if (blob != null)
+            {
+                Debug.Log($"[dancelab] cast loaded: {blob.members.Length} members from {routine.castResource}");
+            }
+            return blob;
+        }
+
+        /// <summary>
+        /// Resolves the body prefab a performer wears, preferring the character's own
+        /// race costume so the whole cast shares one outfit style while keeping their
+        /// own colour. Falls back to the concert's dress when the install lacks one.
+        /// </summary>
+        private string ResolveCostumeBody(CastMemberDef def)
+        {
+            var dataRoot = ResolveDataRoot();
+            var masterPath = System.IO.Path.Combine(dataRoot, "master", "master.mdb");
+            var metaPath = System.IO.Path.Combine(dataRoot, "meta");
+
+            try
+            {
+                using (var db = GameMasterDb.Reader.Open(masterPath))
+                using (var meta = GameMetaReader.MetaDb.Open(metaPath))
+                {
+                    if (db == null || meta == null)
+                    {
+                        return def.bodyBundle;
+                    }
+
+                    var raceDress = CostumeResolver.RaceDressFor(db, def.charaId, def.dressId);
+                    var choice = CostumeResolver.Resolve(db, meta, def.charaId, raceDress);
+                    if (choice == null)
+                    {
+                        choice = CostumeResolver.Resolve(db, meta, def.charaId, def.dressId);
+                    }
+
+                    if (choice != null)
+                    {
+                        Debug.Log($"[dancelab] member {def.charaId} wears dress {raceDress}: {choice.Value.bundle}");
+                        return choice.Value.bundle;
+                    }
+
+                    return def.bodyBundle;
+                }
+            }
+            catch (System.Exception error)
+            {
+                Debug.LogWarning($"[dancelab] costume lookup failed for member {def.charaId}: {error.Message}");
+                return def.bodyBundle;
+            }
+        }
+
+        /// <summary>
+        /// Spawns each cast member from its own game body bundle and lays them out
+        /// inline, facing the camera.
+        /// </summary>
+        private void SpawnCast(CastBlob cast)
+        {
+            var room = new GameObject("DanceRoom");
+            roomRoot = room.transform;
+
+            foreach (var def in cast.members)
+            {
+                var go = new GameObject("Member_" + def.charaId);
+                go.transform.SetParent(roomRoot, false);
+                go.transform.position = new Vector3(def.fallbackX, 0f, def.fallbackZ);
+
+                var member = go.AddComponent<GameCharacter>();
+                member.characterId = def.charaId;
+                member.bodyBundleName = ResolveCostumeBody(def);
+                member.useOutfitTint = true;
+                member.outfitTint = ParseHex(def.color);
+
+                if (!member.Load())
+                {
+                    Debug.LogWarning($"[dancelab] member {def.charaId} body missing: {def.bodyBundle}");
+                    continue;
+                }
+
+                // the prefab sits on the game's own stage height, so bring her down
+                // to the room floor and keep her feet there
+                member.Instance.transform.localPosition = Vector3.zero;
+
+                // some prefabs carry their own lateral offset, so recentre the
+                // rendered body on the slot it was given
+                var smr = member.Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+                if (smr != null)
+                {
+                    var bodyCentre = smr.bounds.center.x;
+                    var offset = bodyCentre - go.transform.position.x;
+                    go.transform.position = new Vector3(
+                        go.transform.position.x - offset,
+                        go.transform.position.y,
+                        go.transform.position.z);
+                    Debug.Log($"[dancelab] member {def.charaId} recentred by {offset:F3} m");
+                }
+
+                castMembers.Add(member);
+                member.SetSlot(go.transform.position);
+                var slot = new RoutineDriver.EnsembleSlot
+                {
+                    member = member,
+                    clipName = def.clip,
+                    slotGroup = def.slotGroup,
+                };
+
+                // a concert may switch one performer's clip while the others keep
+                // dancing, so every member carries its own segment schedule
+                if (def.segments != null)
+                {
+                    slot.segments.AddRange(def.segments);
+                }
+
+                driver.ensemble.Add(slot);
+                Debug.Log($"[dancelab] member {def.charaId} spawned at x={def.fallbackX:F3} " +
+                          $"slot={def.slotGroup} clip={def.clip} segs={slot.segments.Count}");
+            }
+        }
+
+        /// <summary>
+        /// Loads the concert's authored stage placement track, which is what puts each
+        /// performer in the right place at the right moment.
+        /// </summary>
+        private void LoadFormation(Routine routine)
+        {
+            if (string.IsNullOrEmpty(routine.formationResource))
+            {
+                Debug.Log("[dancelab] routine ships no formation track");
+                return;
+            }
+
+            var asset = Resources.Load<TextAsset>("dance/" + routine.formationResource);
+            if (asset == null)
+            {
+                Debug.LogWarning($"[dancelab] formation '{routine.formationResource}' not found");
+                return;
+            }
+
+            var blob = JsonUtility.FromJson<FormationBlob>(asset.text);
+            if (blob == null || blob.groups == null || blob.groups.Length == 0)
+            {
+                Debug.LogWarning("[dancelab] formation parsed empty");
+                return;
+            }
+
+            driver.formation.Load(blob);
+            Debug.Log($"[dancelab] formation loaded: {blob.groups.Length} groups from {routine.formationResource}");
+        }
+
+        /// <summary>Pulls each member's own motion clip out of the local install.</summary>
+        private void LoadEnsembleClips(CastBlob cast, AnimationClip[] table)
+        {
+            var wanted = new List<string>();
+            foreach (var def in cast.members)
+            {
+                if (!wanted.Contains(def.clip))
+                {
+                    wanted.Add(def.clip);
+                }
+
+                // a switched segment names a different clip, so every scheduled clip
+                // has to be fetched as well
+                if (def.segments == null)
+                {
+                    continue;
+                }
+
+                foreach (var seg in def.segments)
+                {
+                    if (!string.IsNullOrEmpty(seg.clip) && !wanted.Contains(seg.clip))
+                    {
+                        wanted.Add(seg.clip);
+                    }
+                }
+            }
+
+            var merged = new List<AnimationClip>(table);
+            foreach (var member in castMembers)
+            {
+                var gameClips = member.LoadSongClips(wanted);
+                foreach (var kv in gameClips)
+                {
+                    var existing = System.Array.Find(merged.ToArray(), c => Normalize(c.name) == Normalize(kv.Key));
+                    if (existing == null)
+                    {
+                        merged.Add(kv.Value);
+                    }
+                }
+            }
+
+            var table2 = merged.ToArray();
+            driver.Configure(driver.routine, table2, dancer, rigPaths);
+            foreach (var member in castMembers)
+            {
+                foreach (var clip in table2)
+                {
+                    member.BindClip(clip);
+                }
+            }
+            Debug.Log($"[dancelab] ensemble clip table holds {table2.Length} clips");
+        }
+
+        private static Color ParseHex(string hex)
+        {
+            if (string.IsNullOrEmpty(hex))
+            {
+                return Color.white;
+            }
+
+            if (!uint.TryParse(hex, System.Globalization.NumberStyles.HexNumber,
+                               System.Globalization.CultureInfo.InvariantCulture, out var v))
+            {
+                return Color.white;
+            }
+
+            return new Color(((v >> 16) & 0xff) / 255f, ((v >> 8) & 0xff) / 255f, (v & 0xff) / 255f, 1f);
+        }
+
+        private float RoomHalfWidth()
+        {
+            return 7.5f;
+        }
+
+        private float RoomDepth()
+        {
+            return 12f;
+        }
+
+        /// <summary>
+        /// Loads the concert's own camera track, so the practice room faces the
+        /// stage from the same direction the filmed concert did.
+        /// </summary>
+        private void LoadConcertCamera(Routine routine)
+        {
+            if (routine == null || string.IsNullOrEmpty(routine.id))
+            {
+                return;
+            }
+
+            var concertId = routine.id.Split('_')[0];
+            var asset = Resources.Load<TextAsset>("dance/camera_" + concertId);
+            if (asset == null)
+            {
+                Debug.Log("[dancelab] no concert camera track for this routine");
+                return;
+            }
+
+            ConcertCamBlob blob;
+            try
+            {
+                blob = JsonUtility.FromJson<ConcertCamBlob>(asset.text);
+            }
+            catch (System.Exception e)
+            {
+                Debug.LogWarning("[dancelab] concert camera track unreadable: " + e.Message);
+                return;
+            }
+
+            concertCamera.Load(blob);
+            Debug.Log($"[dancelab] concert camera loaded: {blob.pos.Length} pos {blob.look.Length} look");
+        }
+
+        /// <summary>
+        /// Frames the whole cast while keeping the concert's own shot direction, so
+        /// stage left reads the same way here as it does in the footage. The camera
+        /// sits along the concert's view ray and pulls back far enough for every
+        /// performer to fit inside the frustum.
+        /// </summary>
+        private void AimCameraAtCast()
+        {
+            if (labCamera == null)
+            {
+                var camGo = new GameObject("LabCamera");
+                labCamera = camGo.AddComponent<Camera>();
+                camGo.tag = "MainCamera";
+            }
+
+            var centers = new List<Vector3>();
+            var extents = new List<Vector3>();
+            foreach (var member in castMembers)
+            {
+                if (member.Instance == null)
+                {
+                    continue;
+                }
+                var smr = member.Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+                if (smr == null)
+                {
+                    continue;
+                }
+                centers.Add(smr.bounds.center);
+                extents.Add(smr.bounds.extents);
+            }
+
+            if (centers.Count == 0)
+            {
+                FollowSubject(dancer);
+                return;
+            }
+
+            var minX = float.MaxValue;
+            var maxX = float.MinValue;
+            var minZ = float.MaxValue;
+            var maxZ = float.MinValue;
+            var minY = float.MaxValue;
+            var maxY = float.MinValue;
+            for (var i = 0; i < centers.Count; i++)
+            {
+                var c = centers[i];
+                var e = extents[i];
+                minX = Mathf.Min(minX, c.x - e.x);
+                maxX = Mathf.Max(maxX, c.x + e.x);
+                minZ = Mathf.Min(minZ, c.z - e.z);
+                maxZ = Mathf.Max(maxZ, c.z + e.z);
+                minY = Mathf.Min(minY, c.y - e.y);
+                maxY = Mathf.Max(maxY, c.y + e.y);
+            }
+
+            var focusX = (minX + maxX) / 2f;
+            var focusY = Mathf.Max(0.9f, (minY + maxY) / 2f);
+            var focusZ = (minZ + maxZ) / 2f;
+            var halfWidth = (maxX - minX) / 2f;
+            var halfHeight = (maxY - minY) / 2f;
+            var depth = maxZ - minZ;
+            var focus = new Vector3(focusX, focusY, focusZ);
+
+            labCamera.fieldOfView = 40f;
+            var aspect = labCamera.aspect;
+            if (aspect <= 0.1f)
+            {
+                aspect = 16f / 9f;
+            }
+
+            // the direction the concert shoots from decides which way is stage left
+            var heading = new Vector3(0f, 0f, -1f);
+            Vector3 concertPos;
+            Vector3 concertTarget;
+            if (cameraMode != CameraMode.Concert &&
+                concertCamera.Loaded &&
+                concertCamera.Evaluate((float)driver.RoutineTime, out concertPos, out concertTarget))
+            {
+                var planar = new Vector3(concertTarget.x - concertPos.x, 0f, concertTarget.z - concertPos.z);
+                if (planar.sqrMagnitude > 0.0001f)
+                {
+                    heading = planar.normalized;
+                }
+            }
+
+            // solve the pull-back so the widest slice of the stage fits the frustum
+            var tanVertical = Mathf.Tan(labCamera.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            var tanHorizontal = tanVertical * aspect;
+            var needed = Mathf.Max(halfWidth / tanHorizontal, halfHeight / tanVertical);
+            var distance = Mathf.Max(2.0f, (needed + depth * 0.75f) / Mathf.Max(0.35f, zoomFactor));
+
+            if (cameraMode == CameraMode.LockPan)
+            {
+                // the camera pans sideways with the cast but keeps its distance and
+                // height fixed, so the horizon never tilts under the dancer
+                labCamera.transform.position =
+                    new Vector3(focusX, 1.6f, focusZ + distance);
+                labCamera.transform.LookAt(new Vector3(focusX, 1.0f, focusZ));
+                return;
+            }
+
+            if (cameraMode == CameraMode.Static)
+            {
+                // a fixed frontal view from the audience side, which puts the world's
+                // larger x on screen left and keeps every performer in frame
+                labCamera.transform.position =
+                    new Vector3(focusX, 1.8f, focusZ + distance + depth * 0.5f);
+                labCamera.transform.LookAt(new Vector3(focusX, 1.0f, focusZ - depth * 0.25f));
+                return;
+            }
+
+            labCamera.transform.position = focus - heading * distance + new Vector3(0f, 0.45f, 0f);
+            labCamera.transform.LookAt(focus);
+        }
+
+        /// <summary>
+        /// Frames the whole cast once for a song window, solving the static camera so
+        /// everyone stays inside the shot from the window start to its end. Called by
+        /// the deterministic capture so a clip never walks out of frame.
+        /// </summary>
+        public void FrameCastAcross(float fromTime, float toTime)
+        {
+            if (labCamera == null || driver == null || castMembers.Count == 0)
+            {
+                return;
+            }
+
+            Bounds grown = default;
+            var any = false;
+            for (var sample = 0; sample <= 8; sample++)
+            {
+                var t = Mathf.Lerp(fromTime, toTime, sample / 8f);
+                driver.StepTo(t);
+                foreach (var member in castMembers)
+                {
+                    if (member.Instance == null)
+                    {
+                        continue;
+                    }
+
+                    var smr = member.Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+                    if (smr == null)
+                    {
+                        continue;
+                    }
+
+                    if (!any)
+                    {
+                        grown = smr.bounds;
+                        any = true;
+                    }
+                    else
+                    {
+                        grown.Encapsulate(smr.bounds);
+                    }
+                }
+            }
+
+            driver.StepTo(fromTime);
+            if (!any)
+            {
+                return;
+            }
+
+            var center = grown.center;
+            var halfWidth = grown.extents.x;
+            var halfHeight = grown.extents.y;
+            var depth = grown.size.z;
+            labCamera.fieldOfView = 40f;
+            var aspect = labCamera.aspect;
+            if (aspect <= 0.1f)
+            {
+                aspect = 16f / 9f;
+            }
+
+            var tanVertical = Mathf.Tan(labCamera.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            var tanHorizontal = tanVertical * aspect;
+            var needed = Mathf.Max(halfWidth / tanHorizontal, halfHeight / tanVertical);
+            var distance = Mathf.Max(2.0f, (needed + depth * 0.75f + 1.5f) / Mathf.Max(0.35f, zoomFactor));
+
+            labCamera.transform.position =
+                new Vector3(center.x, 1.9f, center.z + distance + depth * 0.5f);
+            labCamera.transform.LookAt(new Vector3(center.x, 1.0f, center.z));
+        }
+
+        /// <summary>Finds the game install folder, honouring the run-time override.</summary>
+        private string ResolveDataRoot()
+        {
+            var overrideRoot = System.Environment.GetEnvironmentVariable("DANCE_DATA_ROOT");
+            if (!string.IsNullOrEmpty(overrideRoot))
+            {
+                return overrideRoot;
+            }
+
+            return System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile) +
+                   "/Umamusume/umamusume_Data/Persistent";
+        }
+
+        /// <summary>
+        /// Reads the startup overrides the headless wine runs use, so an official and a
+        /// humanized pass can be captured without any keyboard input.
+        /// </summary>
+        private void ApplyStartupOverrides()
+        {
+            var style = System.Environment.GetEnvironmentVariable("DANCE_STYLE");
+            if (!string.IsNullOrEmpty(style))
+            {
+                driver.style = style.ToLowerInvariant() == "humanized"
+                    ? RoutineDriver.PlayStyle.Humanized
+                    : RoutineDriver.PlayStyle.Official;
+            }
+
+            // DANCE_ZOOM scales the framed distance so headless captures can match
+            // whatever the user has dialled in with the mouse wheel
+            // DANCE_LIST_ASSETS dumps meta database asset names matching a fragment,
+            // so outfit variants can be found in the local install instead of guessed
+            var listFragment = System.Environment.GetEnvironmentVariable("DANCE_LIST_ASSETS");
+            if (!string.IsNullOrEmpty(listFragment))
+            {
+                var listOut = System.Environment.GetEnvironmentVariable("DANCE_LIST_OUT");
+                if (string.IsNullOrEmpty(listOut))
+                {
+                    listOut = System.IO.Path.Combine(
+                        System.IO.Path.GetTempPath(), "dancelab_assets.txt");
+                }
+
+                var dataRoot = ResolveDataRoot();
+                using (var db = GameMetaReader.MetaDb.Open(
+                           System.IO.Path.Combine(dataRoot, "meta")))
+                {
+                    if (db != null)
+                    {
+                        var listLimit = 400;
+                        var limitText = System.Environment.GetEnvironmentVariable("DANCE_LIST_LIMIT");
+                        if (!string.IsNullOrEmpty(limitText))
+                        {
+                            int.TryParse(limitText, out listLimit);
+                        }
+
+                        var names = db.NamesContaining(listFragment, Mathf.Clamp(listLimit, 1, 20000));
+                        System.IO.File.WriteAllLines(listOut, names);
+                        Debug.Log($"[dancelab] listed {names.Count} assets matching {listFragment} to {listOut}");
+                    }
+                }
+            }
+
+            var zoom = System.Environment.GetEnvironmentVariable("DANCE_ZOOM");
+            if (!string.IsNullOrEmpty(zoom) &&
+                float.TryParse(zoom, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var zoomValue))
+            {
+                zoomFactor = Mathf.Clamp(zoomValue, 0.35f, 3f);
+            }
+
+            // viewer-facing default: mirrored-tutorial convention flips the frame so
+            // the performer's left/right matches the viewer copying on screen; the M
+            // key or DANCE_MIRROR=0 flips back to the raw concert orientation
+            var mirror = System.Environment.GetEnvironmentVariable("DANCE_MIRROR");
+            driver.mirror = true;
+            if (!string.IsNullOrEmpty(mirror))
+            {
+                driver.mirror = mirror == "1" || mirror.ToLowerInvariant() == "true";
+            }
+
+            var start = System.Environment.GetEnvironmentVariable("DANCE_START");
+            if (!string.IsNullOrEmpty(start) &&
+                float.TryParse(start, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var secs))
+            {
+                driver.Seek(secs);
+            }
+
+            // formation=authored lets the concert's own stage track own the placement
+            // entirely, which is what the dance practice room uses
+            var placement = System.Environment.GetEnvironmentVariable("DANCE_PLACEMENT");
+            if (!string.IsNullOrEmpty(placement))
+            {
+                var lowered = placement.ToLowerInvariant();
+                if (lowered == "authored")
+                {
+                    driver.placementMode = RoutineDriver.PlacementMode.AuthoredTrack;
+                }
+                else if (lowered == "lane")
+                {
+                    driver.placementMode = RoutineDriver.PlacementMode.FixedLane;
+                }
+                else
+                {
+                    driver.placementMode = RoutineDriver.PlacementMode.StaticSlot;
+                }
+            }
+
+            // DANCE_CAM selects the framing: static holds a fixed frontal view,
+            // lockpan pans with the cast, concert films the stage as recorded
+            var camEnv = System.Environment.GetEnvironmentVariable("DANCE_CAM");
+            if (!string.IsNullOrEmpty(camEnv))
+            {
+                var lowered = camEnv.ToLowerInvariant();
+                if (lowered == "lockpan")
+                {
+                    cameraMode = CameraMode.LockPan;
+                }
+                else if (lowered == "concert")
+                {
+                    cameraMode = CameraMode.Concert;
+                }
+                else
+                {
+                    cameraMode = CameraMode.Static;
+                }
+            }
+
+            Debug.Log($"[dancelab] startup style={driver.style} mirror={driver.mirror} " +
+                      $"routine={driver.routine.id} start={start} " +
+                      $"placement={driver.placementMode} cam={cameraMode}");
+        }
+
+        /// <summary>Reports where the rig actually sits in world space.</summary>
+        private void ReportRigBounds()
+        {
+            var rend = dancer.GetComponentInChildren<Renderer>();
+            if (rend == null)
+            {
+                Debug.Log("[dancelab] bounds: no renderer on the rig");
+                return;
+            }
+
+            var b = rend.bounds;
+            Debug.Log($"[dancelab] bounds min={b.min} max={b.max} center={b.center} " +
+                      $"size={b.size}");
+
+            var head = dancer.Find("Position/Hip/UpBody_Ctrl/Waist/Spine/Chest/Neck/Head");
+            var hip = dancer.Find("Position/Hip");
+            Debug.Log($"[dancelab] head={(head == null ? "null" : head.position.ToString())} " +
+                      $"hip={(hip == null ? "null" : hip.position.ToString())}");
+        }
+
+        private void LoadLibrary()
+        {
+            var text = Resources.Load<TextAsset>("dance/library");
+            var lib = JsonUtility.FromJson<LibraryBlob>(text.text);
+            rigPaths = lib.rig.paths;
+        }
+
+        private void LoadBank()
+        {
+            routines = new List<Routine>();
+            var assets = Resources.LoadAll<TextAsset>("dance");
+            var names = new List<string>();
+            foreach (var asset in assets)
+            {
+                if (asset.name.StartsWith("routine"))
+                {
+                    names.Add(asset.name);
+                }
+            }
+
+            names.Sort((a, b) =>
+            {
+                int ia, ib;
+                var oka = int.TryParse(a.Substring("routine".Length), out ia);
+                var okb = int.TryParse(b.Substring("routine".Length), out ib);
+                if (oka && okb)
+                {
+                    return ia.CompareTo(ib);
+                }
+                return string.CompareOrdinal(a, b);
+            });
+
+            foreach (var name in names)
+            {
+                var asset = Resources.Load<TextAsset>($"dance/{name}");
+                var routine = JsonUtility.FromJson<Routine>(asset.text);
+                if (routine != null && !string.IsNullOrEmpty(routine.id))
+                {
+                    routines.Add(routine);
+                }
+            }
+        }
+
+        /// <summary>Picks the routine named by DANCE_ROUTINE_ID, if one is loaded.</summary>
+        private void SelectRoutineFromEnvironment()
+        {
+            var wanted = System.Environment.GetEnvironmentVariable("DANCE_ROUTINE_ID");
+            if (string.IsNullOrEmpty(wanted))
+            {
+                return;
+            }
+
+            for (var i = 0; i < routines.Count; i++)
+            {
+                if (routines[i].id.Equals(wanted, System.StringComparison.OrdinalIgnoreCase))
+                {
+                    routineIndex = i;
+                    return;
+                }
+            }
+
+            Debug.LogWarning($"[dancelab] no routine with id '{wanted}'");
+        }
+
+        private AnimationClip[] CollectClips()
+        {
+            var list = new List<AnimationClip>();
+            var assets = Resources.LoadAll<AnimationClip>("DanceAnim");
+            list.AddRange(assets);
+            return list.ToArray();
+        }
+
+        private static string Normalize(string name)
+        {
+            return (name ?? "").ToLowerInvariant();
+        }
+
+        private static string[] BuildRig(Transform root)
+        {
+            var libr = Resources.Load<TextAsset>("dance/library");
+            var lib = JsonUtility.FromJson<LibraryBlob>(libr.text);
+            foreach (var p in lib.rig.paths)
+            {
+                RigFactory.CreateChain(root, p);
+            }
+            return lib.rig.paths;
+        }
+
+        private void EnsureCamera(Transform subject)
+        {
+            if (labCamera == null)
+            {
+                var camGo = new GameObject("LabCamera");
+                labCamera = camGo.AddComponent<Camera>();
+                camGo.tag = "MainCamera";
+            }
+
+            FollowSubject(subject);
+        }
+
+        /// <summary>
+        /// Keeps the camera on the dancer. The prefab places her away from the origin,
+        /// so the camera aims at her rendered bounds rather than at the scene origin.
+        /// </summary>
+        private void FollowSubject(Transform subject)
+        {
+            var focus = subject.position + new Vector3(0f, 0.9f, 0f);
+            var smr = GetComponentInChildren<SkinnedMeshRenderer>();
+            if (smr != null)
+            {
+                focus = smr.bounds.center;
+            }
+
+            labCamera.transform.position = focus + new Vector3(0f, 0.2f, -3.2f);
+            labCamera.transform.LookAt(focus);
+        }
+
+        private void Update()
+        {
+            if (Input.GetKeyDown(KeyCode.RightArrow) && routines != null)
+            {
+                routineIndex = (routineIndex + 1) % routines.Count;
+                SelectRoutine();
+            }
+            if (Input.GetKeyDown(KeyCode.LeftArrow) && routines != null)
+            {
+                routineIndex = (routineIndex - 1 + routines.Count) % routines.Count;
+                SelectRoutine();
+            }
+            if (Input.GetKeyDown(KeyCode.M))
+            {
+                driver.mirror = !driver.mirror;
+            }
+            if (Input.GetKeyDown(KeyCode.H))
+            {
+                driver.style = driver.style == RoutineDriver.PlayStyle.Official
+                    ? RoutineDriver.PlayStyle.Humanized
+                    : RoutineDriver.PlayStyle.Official;
+            }
+            if (Input.GetKeyDown(KeyCode.Space))
+            {
+                driver.paused = !driver.paused;
+            }
+            var wheel = Input.GetAxis("Mouse ScrollWheel");
+            if (Mathf.Abs(wheel) > 0.0001f)
+            {
+                zoomFactor = Mathf.Clamp(zoomFactor - wheel * 0.35f, 0.35f, 3f);
+            }
+            if (Input.GetKeyDown(KeyCode.R))
+            {
+                driver.Seek(0.0);
+            }
+        }
+
+        /// <summary>
+        /// Keeps the camera on the cast while the concert's own track moves them
+        /// around the stage, and writes where each performer actually ended up so
+        /// the placement can be measured rather than eyeballed.
+        /// </summary>
+        private void LateUpdate()
+        {
+            // the game's toon shaders read these globals every frame, and the
+            // character mesh disappears without them.
+            GlobalShade.Publish(labCamera);
+
+            if (driver == null || castMembers == null || castMembers.Count == 0)
+            {
+                return;
+            }
+
+            if (driver.placementMode == RoutineDriver.PlacementMode.AuthoredTrack ||
+                cameraMode == CameraMode.LockPan)
+            {
+                AimCameraAtCast();
+            }
+
+            if (Time.frameCount % 15 != 0)
+            {
+                return;
+            }
+
+            var sb = new System.Text.StringBuilder("[dancelab] PLACE");
+            foreach (var slot in driver.ensemble)
+            {
+                if (slot.member?.Instance == null)
+                {
+                    continue;
+                }
+
+                var smr = slot.member.Instance.GetComponentInChildren<SkinnedMeshRenderer>();
+                if (smr == null)
+                {
+                    continue;
+                }
+
+                var c = smr.bounds.center;
+                var vp = labCamera.WorldToViewportPoint(c);
+                var footY = slot.member.LowestFootY();
+                sb.Append($" {slot.slotGroup}=({c.x:F2},{c.z:F2}|vp{vp.x:F3}");
+                // the foot line shows whether she stands on the floor or sinks into it
+                sb.Append($"|fy{(float.IsNaN(footY) ? 0f : footY):F2}");
+                // the concert's own switch says whether this performer is on stage
+                sb.Append(slot.visible ? "|shown" : "|hidden");
+            }
+            sb.Append($" t={driver.RoutineTime:F2}");
+            Debug.Log(sb.ToString());
+        }
+
+        private void SelectRoutine()
+        {
+            var table = CollectClips();
+            driver.Configure(routines[routineIndex], table, dancer, rigPaths);
+        }
+
+        private void OnGUI()
+        {
+            if (transportFont == null)
+            {
+                transportFont = new GUIStyle(GUI.skin.box)
+                {
+                    fontSize = 16,
+                    alignment = TextAnchor.UpperLeft,
+                    wordWrap = false,
+                    normal = { textColor = Color.white },
+                };
+                if (GUI.skin.font != null)
+                {
+                    transportFont.font = GUI.skin.font;
+                }
+            }
+
+            float w = Mathf.Min(Screen.width - 20f, 560f);
+            float h = 96f;
+            var box = new Rect(10, 10, w, h);
+            GUI.Box(box, GUIContent.none, transportFont);
+
+            var t = driver != null ? driver.RoutineTime : 0f;
+            var dur = driver != null ? Mathf.Max(driver.Duration, 0.001f) : 1f;
+
+            // play / pause
+            var ppLabel = driver != null && driver.paused ? "▶ play" : "⏸ pause";
+            if (GUI.Button(new Rect(box.x + 10, box.y + 10, 90, 28), ppLabel))
+                TogglePause();
+
+            // tempo
+            var tempo = driver != null ? driver.rate : 1f;
+            GUI.Label(new Rect(box.x + 110, box.y + 12, 40, 24), $"{tempo:0.00}x");
+            var nt = GUI.HorizontalSlider(new Rect(box.x + 155, box.y + 18, w - 170, 16), tempo, 0.25f, 2f);
+            if (Mathf.Abs(nt - tempo) > 1e-4f && driver != null) driver.rate = nt;
+
+            // scrub
+            GUI.Label(new Rect(box.x + 10, box.y + 44, 90, 24), $"{t:0.00}/{dur:0.00}s");
+            var ns = GUI.HorizontalSlider(new Rect(box.x + 105, box.y + 50, w - 120, 16), (float)t, 0f, dur);
+            if (Mathf.Abs(ns - (float)t) > 1e-4f && driver != null) driver.Seek(ns);
+        }
+
+        private void TogglePause()
+        {
+            if (driver == null) return;
+            driver.paused = !driver.paused;
+        }
+
+        [System.Serializable]
+        private class LibraryBlob
+        {
+            public RigBlob rig;
+        }
+
+        [System.Serializable]
+        private class RigBlob
+        {
+            public string root;
+            public string[] paths;
+            public Dictionary<string, string> parents;
+        }
+    }
+}
