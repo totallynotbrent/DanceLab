@@ -206,12 +206,25 @@ namespace DanceLab.Runtime
             }
         }
 
-        /// <summary>Opens the bundle for one meta row, returning null when it is missing.</summary>
+        private static readonly Dictionary<string, AssetBundle> openBundles = new Dictionary<string, AssetBundle>();
+
+        /// <summary>
+        /// Opens the bundle for one meta row, reusing an already-open instance so Unity
+        /// never hits "another AssetBundle with the same files is already loaded".
+        /// </summary>
         public static AssetBundle OpenBundle(AssetRow row, string dataRoot)
         {
             if (row == null || string.IsNullOrEmpty(row.hash))
             {
                 return null;
+            }
+
+            lock (openBundles)
+            {
+                if (openBundles.TryGetValue(row.hash, out var cached) && cached != null)
+                {
+                    return cached;
+                }
             }
 
             var path = Path.Combine(dataRoot, "dat", row.hash.Substring(0, 2), row.hash);
@@ -227,6 +240,11 @@ namespace DanceLab.Runtime
                 if (bundle == null)
                 {
                     Debug.LogWarning($"[dancelab] bundle would not load: {row.name}");
+                    return null;
+                }
+                lock (openBundles)
+                {
+                    openBundles[row.hash] = bundle;
                 }
                 return bundle;
             }

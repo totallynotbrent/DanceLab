@@ -2,10 +2,9 @@ name: Build and release Windows player
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
+      - "experimental"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -47,6 +46,16 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Pin .NET SDK 8 for the launcher
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://dot.net/v1/dotnet-install.ps1" -OutFile dotnet-install.ps1
+          .\dotnet-install.ps1 -Channel 8.0 -InstallDir "$env:LOCALAPPDATA\dotnet8"
+          Add-Content -Path $env:GITHUB_ENV -Value "DOTNET_ROOT=$env:LOCALAPPDATA\dotnet8"
+          Add-Content -Path $env:GITHUB_ENV -Value "PATH=$env:LOCALAPPDATA\dotnet8;$env:PATH"
+          dotnet --version | Out-Host
+          if ((dotnet --version) -notmatch '^8\.0\.') { Write-Error "sdk pin failed"; exit 1 }
 
       - name: Cache Unity Library
         uses: actions/cache@v4
@@ -97,6 +106,22 @@ jobs:
           allowDirtyBuild: true
           versioning: Semantic
 
+      - name: Build UmaLauncher
+        shell: pwsh
+        run: |
+          dotnet --version | Out-Host
+          $ver = if ("${{ github.ref }}" -like "refs/tags/v*") { "${{ github.ref_name }}".Substring(1) } else { "0.0.0" }
+          dotnet publish Tools/UmaLauncher/UmaLauncher.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:EnableWindowsTargeting=true -p:Version=$ver -o launcher_out
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # single-file publish only bundles managed assemblies; the sqlite native
+          # provider ships as a loose sibling dll next to the exe.
+          Test-Path launcher_out/e_sqlite3.dll || { Write-Error "e_sqlite3.dll missing from publish output"; exit 1 }
+          # stamped into the zip so the updater can compare its build commit
+          # against the latest experimental release.
+          "$env:GITHUB_SHA" | Set-Content -Path "launcher_out/build.txt" -NoNewline
+          Copy-Item -Path "Tools/UmaLauncher/lang" -Destination "launcher_out/lang" -Recurse -Force
+          Copy-Item -Path "Tools/UmaLauncher/assets" -Destination "launcher_out/assets" -Recurse -Force
+
       - name: Package Windows build
         shell: pwsh
         run: |
@@ -104,6 +129,15 @@ jobs:
           Remove-Item -Path $stage -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item -Path "build/StandaloneWindows64/*" -Destination $stage -Recurse -Force
+          # il2cpp players ship GameAssembly.dll next to the exe; mono builds have
+          # Managed/Assembly-CSharp.dll instead and die with "Failed to load mono".
+          Test-Path "$stage/GameAssembly.dll" || { Write-Error "player is not il2cpp (no GameAssembly.dll)"; exit 1 }
+          Remove-Item -Path "$stage/DanceLab_Data/il2cppOutput" -Recurse -Force -ErrorAction SilentlyContinue
+          Copy-Item -Path "launcher_out/UmaLauncher.exe" -Destination $stage -Force
+          Copy-Item -Path "launcher_out/e_sqlite3.dll" -Destination $stage -Force
+          Copy-Item -Path "launcher_out/build.txt" -Destination $stage -Force
+          Copy-Item -Path "launcher_out/lang" -Destination "$stage/lang" -Recurse -Force
+          Copy-Item -Path "launcher_out/assets" -Destination "$stage/assets" -Recurse -Force
           Get-ChildItem -Path $stage -Directory -Filter "*_BackUpThisFolder_ButDontShipItWithYourGame" -ErrorAction SilentlyContinue |
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           Get-ChildItem -Path $stage -Directory -Filter "*_BurstDebugInformation_DoNotShip*" -ErrorAction SilentlyContinue |
@@ -114,7 +148,7 @@ jobs:
               Where-Object { $_.Name -ne "DanceLab_Data" } |
               Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
             Get-ChildItem -Path $stage -Filter "*.exe" -File |
-              Where-Object { $_.BaseName -ne "DanceLab" -and $_.Name -ne "UnityCrashHandler64.exe" } |
+              Where-Object { $_.BaseName -notin @("DanceLab","UmaLauncher","UnityCrashHandler64") } |
               Remove-Item -Force -ErrorAction SilentlyContinue
           }
           Get-ChildItem -Path $stage -Include "*.pdb","*.mdb","*.mv2","*_s.debug" -Recurse -File -ErrorAction SilentlyContinue |
@@ -139,10 +173,17 @@ jobs:
           compression-level: 0
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/tags/experimental'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$RELEASE_TAG" "DanceLab-Windows-x64.zip" "DanceLab-Windows-x64.zip.sha256" --title "$RELEASE_TAG" --notes ""
+          set -e
+          if gh release view "$RELEASE_TAG" --json id >/dev/null 2>&1; then
+            echo "release $RELEASE_TAG already exists; uploading assets with --clobber"
+            gh release upload "$RELEASE_TAG" "DanceLab-Windows-x64.zip" "DanceLab-Windows-x64.zip.sha256" --clobber
+          else
+            gh release create "$RELEASE_TAG" "DanceLab-Windows-x64.zip" "DanceLab-Windows-x64.zip.sha256" --title "$RELEASE_TAG" --notes ""
+          fi
+          gh release view "$RELEASE_TAG" --json assets -q '.assets | length'

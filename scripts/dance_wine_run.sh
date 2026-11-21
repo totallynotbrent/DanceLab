@@ -16,7 +16,7 @@ MIRROR=${5:-0}
 START=${6:-0}
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-PLAYER=$ROOT/win_build/DanceLab-Windows-x64
+PLAYER=${DANCE_PLAYER_DIR:-$ROOT/win_build/DanceLab-Windows-x64}
 SHOT_DIR=$ROOT/shots/$TAG
 LOG_DIR=$ROOT/wine_logs
 CONTAINER=dancelab-wine
@@ -53,9 +53,14 @@ podman run --name "$CONTAINER" \
   -e DANCE_STYLE="$STYLE" \
   -e DANCE_MIRROR="$MIRROR" \
   -e DANCE_START="$START" \
+  -e DANCE_CAP_START="$START" \
   -e DANCE_DATA_ROOT="Z:\\gamedata" \
   -e DANCE_ROUTINE_ID="${DANCE_ROUTINE_ID:-}" \
+  -e DANCE_STAGE="${DANCE_STAGE:-}" \
   -e DANCE_CAM="${DANCE_CAM:-}" \
+  -e DANCE_POSTFX_OFF="${DANCE_POSTFX_OFF:-}" \
+  -e DANCE_POSTFX_STAGES="${DANCE_POSTFX_STAGES:-}" \
+  -e DANCE_POSTFX_SONG="${DANCE_POSTFX_SONG:-}" \
   -e DANCE_PLACEMENT="${DANCE_PLACEMENT:-}" \
   -e DANCE_ZOOM="${DANCE_ZOOM:-}" \
   -e DANCE_LIST_ASSETS="${DANCE_LIST_ASSETS:-}" \
