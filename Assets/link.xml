@@ -1,0 +1,6 @@
+<linker>
+  <assembly fullname="umamusume">
+    <namespace fullname="Gallop" preserve="all"/>
+    <namespace fullname="Gallop.Live" preserve="all"/>
+  </assembly>
+</linker>

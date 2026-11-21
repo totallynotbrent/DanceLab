@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using UnityEngine;
 
 namespace DanceLab.Runtime
@@ -19,8 +21,8 @@ namespace DanceLab.Runtime
         private GUIStyle transportFont;
         private Transform dancer;
         private Transform roomRoot;
-        private readonly ConcertCamera concertCamera = new ConcertCamera();
         private readonly List<GameCharacter> castMembers = new List<GameCharacter>();
+        private LauncherSelection pendingSelection;
 
         /// <summary>How the practice room frames the stage.</summary>
         public enum CameraMode
@@ -30,9 +32,6 @@ namespace DanceLab.Runtime
 
             /// <summary>A fixed view that pans sideways with the cast.</summary>
             LockPan,
-
-            /// <summary>The concert film's own camera track.</summary>
-            Concert,
         }
 
         private CameraMode cameraMode = CameraMode.Static;
@@ -42,6 +41,18 @@ namespace DanceLab.Runtime
 
         private void Awake()
         {
+            // the launcher probes the viewer with -dumpicons on first run to export
+            // jacket/portrait art so UmaLauncher's UI can show them.
+            foreach (var arg in System.Environment.GetCommandLineArgs())
+            {
+                if (arg == "-dumpicons")
+                {
+                    DumpIcons();
+                    Application.Quit();
+                    return;
+                }
+            }
+
             // headless capture prioritises throughput over fidelity: cheapest
             // shadows, no aa, lowest anisotropic level, smallest render scale
             QualitySettings.shadows = ShadowQuality.Disable;
@@ -54,6 +65,7 @@ namespace DanceLab.Runtime
 
             LoadLibrary();
             LoadBank();
+            ApplyLauncherSelection();
             SelectRoutineFromEnvironment();
 
             var rootGo = new GameObject("Dancer");
@@ -74,12 +86,24 @@ namespace DanceLab.Runtime
             {
                 driver.character = null;
                 LoadFormation(routines[routineIndex]);
-                LoadConcertCamera(routines[routineIndex]);
                 SpawnCast(cast);
                 driver.Configure(routines[routineIndex], table, dancer, rigPaths);
                 LoadEnsembleClips(cast, table);
                 ApplyStartupOverrides();
-                DanceRoom.Build(roomRoot, RoomHalfWidth(), RoomDepth(), 6f);
+                var stage = StageSelector.Select(driver.routine.id);
+                if (stage == StageSelector.RoomStage)
+                {
+                    DanceRoom.Build(roomRoot, RoomHalfWidth(), RoomDepth(), 6f);
+                }
+                else
+                {
+                    var venue = GameStageVenue.Load(stage, roomRoot);
+                    if (venue == null)
+                    {
+                        DanceRoom.Build(roomRoot, RoomHalfWidth(), RoomDepth(), 6f);
+                    }
+                }
+                Debug.Log($"[dancelab] stage selected: {stage}");
                 AimCameraAtCast();
                 ReportCastLayout();
                 MaybeBeginSongTimeCapture();
@@ -141,6 +165,11 @@ namespace DanceLab.Runtime
 
             ReportRigBounds();
             EnsureCamera(dancer);
+            // the single-character routine path needs the same post chain as the
+            // ensemble path, with the post-fx component added first so the chroma
+            // pass runs last in the camera's render-image chain.
+            SetupPostfx(routines[routineIndex].id);
+            SetupChroma(routines[routineIndex].id);
             MaybeBeginSongTimeCapture();
         }
 
@@ -241,6 +270,26 @@ namespace DanceLab.Runtime
             }
         }
 
+        /// <summary>Returns a copy of a cast member wearing a different dress.</summary>
+        private static CastMemberDef WithDress(CastMemberDef def, int dressId)
+        {
+            var copy = new CastMemberDef
+            {
+                positionId = def.positionId,
+                charaId = def.charaId,
+                bodyBundle = def.bodyBundle,
+                dressId = dressId,
+                color = def.color,
+                sequenceIndex = def.sequenceIndex,
+                clip = def.clip,
+                slotGroup = def.slotGroup,
+                fallbackX = def.fallbackX,
+                fallbackZ = def.fallbackZ,
+                segments = def.segments,
+            };
+            return copy;
+        }
+
         /// <summary>
         /// Spawns each cast member from its own game body bundle and lays them out
         /// inline, facing the camera.
@@ -250,15 +299,33 @@ namespace DanceLab.Runtime
             var room = new GameObject("DanceRoom");
             roomRoot = room.transform;
 
+
             foreach (var def in cast.members)
             {
-                var go = new GameObject("Member_" + def.charaId);
+                // the launcher's pick overrides the shipped dress for a matched performer
+                var dressId = def.dressId;
+                if (pendingSelection != null)
+                {
+                    foreach (var pick in pendingSelection.slots)
+                    {
+                        if (pick.chara_id == def.charaId && pick.dress_id > 0)
+                        {
+                            dressId = pick.dress_id;
+                            Debug.Log($"[dancelab] member {def.charaId} takes launcher dress {dressId}");
+                            break;
+                        }
+                    }
+                }
+
+                var tuned = dressId != def.dressId ? WithDress(def, dressId) : def;
+
+                var go = new GameObject("Member_" + tuned.charaId);
                 go.transform.SetParent(roomRoot, false);
-                go.transform.position = new Vector3(def.fallbackX, 0f, def.fallbackZ);
+                go.transform.position = new Vector3(tuned.fallbackX, 0f, tuned.fallbackZ);
 
                 var member = go.AddComponent<GameCharacter>();
-                member.characterId = def.charaId;
-                member.bodyBundleName = ResolveCostumeBody(def);
+                member.characterId = tuned.charaId;
+                member.bodyBundleName = ResolveCostumeBody(tuned);
                 member.useOutfitTint = true;
                 member.outfitTint = ParseHex(def.color);
 
@@ -306,6 +373,68 @@ namespace DanceLab.Runtime
                 Debug.Log($"[dancelab] member {def.charaId} spawned at x={def.fallbackX:F3} " +
                           $"slot={def.slotGroup} clip={def.clip} segs={slot.segments.Count}");
             }
+
+            SetupPostfx(routines[routineIndex].id);
+            SetupChroma(routines[routineIndex].id);
+        }
+
+
+        private void SetupPostfx(string routineId)
+        {
+            if (string.IsNullOrEmpty(routineId)) { Debug.Log("[dancelab] postfx: no routine id"); return; }
+            var cam = UnityEngine.Camera.main;
+            if (cam != null && cam.GetComponent<LabPostfxFeature>() == null)
+            {
+                var pf = cam.gameObject.AddComponent<LabPostfxFeature>();
+                pf.bloomShader = UnityEngine.Resources.Load<Shader>("lab_bloom");
+                pf.filmShader = UnityEngine.Resources.Load<Shader>("lab_film");
+                pf.radialShader = UnityEngine.Resources.Load<Shader>("lab_radial");
+                pf.tiltShader = UnityEngine.Resources.Load<Shader>("lab_tiltshift");
+                pf.gradeShader = UnityEngine.Resources.Load<Shader>("lab_grade");
+                pf.lensdShader = UnityEngine.Resources.Load<Shader>("lab_lensd");
+                pf.chromaShader = UnityEngine.Resources.Load<Shader>("lab_chroma");
+                LabPostfxFeature.instance = pf;
+            }
+            var feat = LabPostfxFeature.instance;
+            if (feat == null) { Debug.Log("[dancelab] postfx: no camera/feature"); return; }
+            // the override isolates an authored track on an existing routine for A/B verification
+            var songId = System.Environment.GetEnvironmentVariable("DANCE_POSTFX_SONG");
+            if (string.IsNullOrEmpty(songId)) songId = routineId.Split('_')[0];
+            var ta = Resources.Load<TextAsset>("dance/postfx_" + songId);
+            if (ta == null) { Debug.Log("[dancelab] postfx: textasset null for " + songId); feat.doc = null; return; }
+            feat.doc = JsonUtility.FromJson<LabPostfxFeature.Doc>(ta.text);
+            Debug.Log($"[dancelab] postfx loaded song={songId} bloom={feat.doc?.bloom.Count ?? 0} " +
+                      $"film={feat.doc?.film1.Count ?? 0}/{feat.doc?.film2.Count ?? 0}/{feat.doc?.film3.Count ?? 0} " +
+                      $"tilt={feat.doc?.tilt.Count ?? 0} radial={feat.doc?.radial.Count ?? 0} " +
+                      $"grade={feat.doc?.grade.Count ?? 0} lensd={feat.doc?.lensd.Count ?? 0}");
+        }
+
+
+        private void SetupChroma(string routineId)
+        {
+            if (string.IsNullOrEmpty(routineId)) { Debug.Log("[dancelab] chroma: no routine id"); return; }
+            var ta = Resources.Load<TextAsset>("dance/chroma_" + routineId.Split('_')[0]);
+            if (ta == null) { Debug.Log("[dancelab] chroma: textasset null for " + routineId); return; }
+            var track = JsonUtility.FromJson<LabChromaFeature.ChromaTrack>(ta.text);
+            Debug.Log($"[dancelab] chroma loaded keys={(track?.keys.Count ?? 0)}");
+            // the post-fx chain composites chroma last, so it owns the track when
+            // the chain is present and the standalone component handles the rest.
+            var pf = LabPostfxFeature.instance;
+            if (pf != null)
+            {
+                pf.chromaTrack = track;
+                return;
+            }
+            var cam = UnityEngine.Camera.main;
+            if (cam != null && cam.GetComponent<LabChromaFeature>() == null)
+            {
+                var nf = cam.gameObject.AddComponent<LabChromaFeature>();
+                nf.shader = UnityEngine.Resources.Load<Shader>("lab_chroma");
+                LabChromaFeature.instance = nf;
+            }
+            var feat = LabChromaFeature.instance;
+            if (feat == null) { Debug.Log("[dancelab] chroma: no camera/feature"); return; }
+            feat.track = track;
         }
 
         /// <summary>
@@ -418,40 +547,6 @@ namespace DanceLab.Runtime
         }
 
         /// <summary>
-        /// Loads the concert's own camera track, so the practice room faces the
-        /// stage from the same direction the filmed concert did.
-        /// </summary>
-        private void LoadConcertCamera(Routine routine)
-        {
-            if (routine == null || string.IsNullOrEmpty(routine.id))
-            {
-                return;
-            }
-
-            var concertId = routine.id.Split('_')[0];
-            var asset = Resources.Load<TextAsset>("dance/camera_" + concertId);
-            if (asset == null)
-            {
-                Debug.Log("[dancelab] no concert camera track for this routine");
-                return;
-            }
-
-            ConcertCamBlob blob;
-            try
-            {
-                blob = JsonUtility.FromJson<ConcertCamBlob>(asset.text);
-            }
-            catch (System.Exception e)
-            {
-                Debug.LogWarning("[dancelab] concert camera track unreadable: " + e.Message);
-                return;
-            }
-
-            concertCamera.Load(blob);
-            Debug.Log($"[dancelab] concert camera loaded: {blob.pos.Length} pos {blob.look.Length} look");
-        }
-
-        /// <summary>
         /// Frames the whole cast while keeping the concert's own shot direction, so
         /// stage left reads the same way here as it does in the footage. The camera
         /// sits along the concert's view ray and pulls back far enough for every
@@ -522,20 +617,8 @@ namespace DanceLab.Runtime
                 aspect = 16f / 9f;
             }
 
-            // the direction the concert shoots from decides which way is stage left
+            // stage-left heading: fixed forward view
             var heading = new Vector3(0f, 0f, -1f);
-            Vector3 concertPos;
-            Vector3 concertTarget;
-            if (cameraMode != CameraMode.Concert &&
-                concertCamera.Loaded &&
-                concertCamera.Evaluate((float)driver.RoutineTime, out concertPos, out concertTarget))
-            {
-                var planar = new Vector3(concertTarget.x - concertPos.x, 0f, concertTarget.z - concertPos.z);
-                if (planar.sqrMagnitude > 0.0001f)
-                {
-                    heading = planar.normalized;
-                }
-            }
 
             // solve the pull-back so the widest slice of the stage fits the frustum
             var tanVertical = Mathf.Tan(labCamera.fieldOfView * 0.5f * Mathf.Deg2Rad);
@@ -646,8 +729,40 @@ namespace DanceLab.Runtime
                 return overrideRoot;
             }
 
+            var launcherRoot = LauncherBridge.LoadMainPath();
+            if (!string.IsNullOrEmpty(launcherRoot))
+            {
+                return launcherRoot;
+            }
+
             return System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile) +
                    "/Umamusume/umamusume_Data/Persistent";
+        }
+
+        /// <summary>
+        /// Takes the launcher's pick: selection.json chooses the routine by music
+        /// id and supplies the dressed cast; without it the env/default path runs.
+        /// </summary>
+        private void ApplyLauncherSelection()
+        {
+            var sel = LauncherBridge.LoadSelection();
+            if (sel == null)
+            {
+                return;
+            }
+
+            pendingSelection = sel;
+            for (var i = 0; i < routines.Count; i++)
+            {
+                if (routines[i].id.StartsWith(sel.music_id + "_", System.StringComparison.Ordinal))
+                {
+                    routineIndex = i;
+                    Debug.Log($"[dancelab] launcher selected music {sel.music_id} -> routine {routines[i].id}");
+                    return;
+                }
+            }
+
+            Debug.LogWarning($"[dancelab] launcher music {sel.music_id} has no routine in the bank");
         }
 
         /// <summary>
@@ -665,7 +780,7 @@ namespace DanceLab.Runtime
             }
 
             // DANCE_ZOOM scales the framed distance so headless captures can match
-            // whatever the user has dialled in with the mouse wheel
+            // whatever scroll-wheel zoom is currently dialled in
             // DANCE_LIST_ASSETS dumps meta database asset names matching a fragment,
             // so outfit variants can be found in the local install instead of guessed
             var listFragment = System.Environment.GetEnvironmentVariable("DANCE_LIST_ASSETS");
@@ -754,10 +869,6 @@ namespace DanceLab.Runtime
                 {
                     cameraMode = CameraMode.LockPan;
                 }
-                else if (lowered == "concert")
-                {
-                    cameraMode = CameraMode.Concert;
-                }
                 else
                 {
                     cameraMode = CameraMode.Static;
@@ -767,6 +878,83 @@ namespace DanceLab.Runtime
             Debug.Log($"[dancelab] startup style={driver.style} mirror={driver.mirror} " +
                       $"routine={driver.routine.id} start={start} " +
                       $"placement={driver.placementMode} cam={cameraMode}");
+        }
+
+        /// <summary>
+        /// Exports song jackets and character portraits beside the exe so UmaLauncher's
+        /// UI can show them. Jacket art: live/jacket/jacket_icon_l_<music_id>.
+        /// Character portraits: chara/chr<id>/chr_icon_<id>.
+        /// </summary>
+        private void DumpIcons()
+        {
+            try
+            {
+                var baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                var jacketDir = Path.Combine(baseDir, "jackets");
+                var iconDir = Path.Combine(baseDir, "charicons");
+                Directory.CreateDirectory(jacketDir);
+                Directory.CreateDirectory(iconDir);
+
+                var dataRoot = ResolveDataRoot();
+                using var meta = GameMetaReader.MetaDb.Open(Path.Combine(dataRoot, "meta"));
+                if (meta == null)
+                {
+                    Debug.LogError("[icons] meta db not found");
+                    return;
+                }
+
+                // jackets from live_data music ids, one jacket per song
+
+                // scan meta for all jacket rows live/jacket/jacket_icon_l_<mid>
+                var jacketRows = new Dictionary<int, GameMetaReader.AssetRow>();
+                for (var mid = 1000; mid < 1200; mid++)
+                {
+                    var name = $"live/jacket/jacket_icon_l_{mid}";
+                    var row = meta.Lookup(name);
+                    if (row != null) jacketRows[mid] = row;
+                }
+
+                var jackets = 0;
+                foreach (var kv in jacketRows)
+                {
+                    var bundle = GameMetaReader.OpenBundle(kv.Value, dataRoot);
+                    if (bundle == null) continue;
+                    var tex = bundle.LoadAsset<Texture2D>($"jacket_icon_l_{kv.Key}");
+                    if (tex == null) continue;
+                    var png = tex.EncodeToPNG();
+                    File.WriteAllBytes(Path.Combine(jacketDir, $"{kv.Key}.png"), png);
+                    jackets++;
+                    bundle.Unload(false);
+                }
+
+                // character portraits
+                var charaIds = new List<int>();
+
+                for (var id = 1000; id < 1200; id++)
+                {
+                    var name = $"chara/chr{id}/chr_icon_{id}";
+                    var row = meta.Lookup(name);
+                    if (row == null) continue;
+                    var bundle = GameMetaReader.OpenBundle(row, dataRoot);
+                    if (bundle == null) continue;
+                    var tex = bundle.LoadAsset<Texture2D>($"chr_icon_{id}");
+                    if (tex == null)
+                    {
+                        bundle.Unload(false);
+                        continue;
+                    }
+                    var png = tex.EncodeToPNG();
+                    File.WriteAllBytes(Path.Combine(iconDir, $"{id}.png"), png);
+                    charaIds.Add(id);
+                    bundle.Unload(false);
+                }
+
+                Debug.Log($"[icons] wrote {jackets} jackets and {charaIds.Count} character icons to {baseDir}");
+            }
+            catch (System.Exception e)
+            {
+                Debug.LogError($"[icons] dump failed: {e}");
+            }
         }
 
         /// <summary>Reports where the rig actually sits in world space.</summary>
@@ -969,6 +1157,7 @@ namespace DanceLab.Runtime
             {
                 return;
             }
+
 
             var sb = new System.Text.StringBuilder("[dancelab] PLACE");
             foreach (var slot in driver.ensemble)

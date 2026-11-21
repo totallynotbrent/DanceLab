@@ -36,3 +36,13 @@ __pycache__/
 
 # internal notes, not shipped
 /docs/
+
+# local build logs
+build*.log
+
+# packaged release bundle
+/dist/
+
+# dotnet build output
+Tools/UmaLauncher/bin/
+Tools/UmaLauncher/obj/
